@@ -1,0 +1,1217 @@
+// 【Claude（Anthropic）制作 · 算鱼账 第一阶段】
+// app.js —— 启动流程、路由、所有页面
+// 一屏一件事；每页都有大「返回」按钮，不靠滑动手势、不靠长按
+
+import {
+  h, btn, mount, topBar, section, openLayer, confirmDialog, alertDialog, chooseDialog, textPrompt, numberPrompt,
+  pinPrompt, keypad, dateBar, monthBar, toast, undoBar, showError, installGlobal, shareOrDownload, pickFile, pickFiles, copyText,
+} from './ui.js';
+import {
+  formatRM, formatQty, parseQty, parseMoney, lineAmount, sumTotal, typeKey, priceJump,
+  todayStr, monthOf, formatDateCN, weekdayCN, formatMonthCN, formatDateTime,
+} from './calc.js';
+import * as db from './db.js';
+import * as boats from './boats.js';
+import * as prices from './prices.js';
+import * as receipts from './receipts.js';
+import * as sync from './sync.js';
+import * as ocr from './ocr.js';
+
+const state = {
+  settings: null,
+  recBoat: null, recMonth: monthOf(todayStr()), // 看记录的筛选
+  monBoat: null, monMonth: monthOf(todayStr()), // 月结的选择
+};
+const readOnly = () => !!state.settings?.readOnly;
+const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
+const refreshSettings = async () => { state.settings = await db.getSettings(); };
+const objectUrls = [];
+
+// ═════════ 路由 ═════════
+// [网址规则, 页面函数, 只读模式下是否禁止]
+const routes = [
+  [/^#\/home$/, pageHome],
+  [/^#\/new$/, pageNewBoat, true],
+  [/^#\/new\/([^/]+)$/, pageNewMode, true],
+  [/^#\/photo\/([^/]+)$/, pagePhoto, true],
+  [/^#\/batch$/, pageBatch, true],
+  [/^#\/conflicts$/, pageConflicts, true],
+  [/^#\/edit$/, pageEdit, true],
+  [/^#\/confirm$/, pageConfirm, true],
+  [/^#\/saved\/([^/]+)$/, pageSaved],
+  [/^#\/records$/, pageRecords],
+  [/^#\/receipt\/([^/]+)$/, pageReceipt],
+  [/^#\/trash$/, pageTrash],
+  [/^#\/boats$/, pageBoats, true],
+  [/^#\/boat\/([^/]+)$/, pageBoat, true],
+  [/^#\/item\/([^/]+)$/, pageItem, true],
+  [/^#\/monthly$/, pageMonthly],
+  [/^#\/settings$/, pageSettings],
+];
+
+let routeSeq = 0;
+async function route() {
+  const my = ++routeSeq;
+  while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
+  const hash = location.hash || '#/home';
+  for (const [re, fn, blockRO] of routes) {
+    const m = re.exec(hash);
+    if (!m) continue;
+    if (blockRO && readOnly()) return go('#/home');
+    // show() 只在还是当前这一页时才画，防止快速换页时旧页面盖掉新页面
+    const show = (...nodes) => { if (my === routeSeq) mount(...nodes); };
+    try { await fn(show, ...m.slice(1).map(decodeURIComponent)); } catch (e) { showError(e); }
+    return;
+  }
+  go('#/home');
+}
+
+let routerStarted = false;
+function startRouter() {
+  if (!routerStarted) {
+    window.addEventListener('hashchange', route);
+    // 背景同步完：只更新主页的状态点和黄色提示条，绝不重画她正在用的页面（开单页打一半不会被冲掉）
+    window.addEventListener('sync-status', () => {
+      paintSyncBar();
+      if (location.hash === '#/home') route();
+    });
+    routerStarted = true;
+    sync.startAutoSync();
+    ocr.resumeQueue(onQueueChange);
+  }
+  if (!location.hash || location.hash === '#') location.hash = '#/home';
+  else route();
+}
+
+// 连续同步失败超过 1 小时：顶部黄色提示条（资料都还在手机里，不影响开单）
+async function paintSyncBar() {
+  const st = await sync.getStatus();
+  let bar = document.getElementById('syncbar');
+  if (!st.showBar) { bar?.remove(); return; }
+  if (!bar) {
+    bar = h('div', { id: 'syncbar', class: 'hint syncbar' }, '网络有问题，资料还没传到云端（都还存在手机里，照常开单）');
+    document.body.prepend(bar);
+  }
+}
+
+// 一次拍很多张：背景识别好一张，在待核对页就更新画面
+const onQueueChange = () => { if (location.hash === '#/batch' || location.hash === '#/home') route(); };
+
+// ═════════ 启动 ═════════
+async function boot() {
+  installGlobal();
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+  navigator.storage?.persist?.().catch(() => {}); // 请浏览器不要自动清掉资料
+  try {
+    await db.openDB();
+    await refreshSettings();
+  } catch (e) {
+    console.error(e);
+    return mount(h('p', { class: 'big-text' }, '这台手机打不开资料库。请用 Chrome（安卓）或 Safari（苹果）打开。'));
+  }
+  if (!state.settings?.familyCode) return startFirstRun();
+  if (state.settings.pinHash) return showLock(afterUnlock);
+  afterUnlock();
+}
+
+function afterUnlock() {
+  db.maybeAutoBackup().catch((e) => console.error(e));
+  startRouter();
+}
+
+// ═════════ 首次打开 ═════════
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isStandalone = () => navigator.standalone === true || matchMedia('(display-mode: standalone), (display-mode: fullscreen)').matches;
+
+async function startFirstRun() {
+  if (isIOS() && !isStandalone() && !(await db.getMeta('iosGuideDone'))) return showIOSGuide();
+  showWelcome();
+}
+
+// iPhone：Safari 里和主屏幕上的资料是分开存的，一定要先装好再开始记账
+function showIOSGuide() {
+  mount(
+    h('h1', { class: 'title' }, '请先把「算鱼账」放到主屏幕'),
+    h('ol', { class: 'guide' },
+      h('li', null, '点屏幕下面的「分享」按钮（方框里有个向上的箭头）'),
+      h('li', null, '在出来的选单里找「添加到主屏幕」，点它'),
+      h('li', null, '右上角点「添加」'),
+      h('li', null, '回到手机桌面，点「算鱼账」图标打开')),
+    h('div', { class: 'hint', style: 'margin:20px 0' }, '一定要从桌面的图标打开。在这个网页里记的账，装好之后会看不到。'),
+    btn('先不装，直接用', async () => {
+      const ok = await confirmDialog({ title: '真的不装吗？', text: '在这里记的账，以后装到主屏幕后会看不到。', ok: '我知道，直接用', cancel: '回去安装', danger: true });
+      if (!ok) return;
+      await db.setMeta('iosGuideDone', 1);
+      showWelcome();
+    }, 'plain'));
+}
+
+function showWelcome() {
+  mount(
+    h('h1', { class: 'title' }, '算鱼账'),
+    h('div', { class: 'stack' },
+      btn('我是第一次用', () => showNewCode(sync.generateFamilyCode(), async (code) => {
+        await db.saveSettings({ familyCode: code, familyNew: 1 }); // 第一次同步时在云端登记
+        await boats.seedDemo();
+        await refreshSettings();
+        startRouter();
+      }), 'primary big'),
+      btn('我有家庭码', () => showEnterCode((code) => restoreWith(code, showWelcome), showWelcome), 'plain big')));
+}
+
+// 换手机：用家庭码从云端拿回全部资料和照片
+async function restoreWith(code, onBack) {
+  const prev = state.settings?.familyCode ?? null;
+  await db.saveSettings({ familyCode: code, familyNew: 0 });
+  await refreshSettings();
+  if (!sync.isConfigured()) {
+    await alertDialog('家庭码已存好。云端还没设定好，等设定好会自动拿回资料。');
+    return startRouter();
+  }
+  const status = h('p', { class: 'big-text' }, '正在从云端拿回资料…');
+  mount(h('h1', { class: 'title' }, '拿回资料'), h('div', { class: 'spinner' }), status, h('p', { class: 'dlg-text' }, '请不要关掉 App'));
+  try {
+    const r = await sync.restore((what, n, total) => {
+      status.textContent = what === '资料' ? `正在拿回资料…（${n} 笔）` : `照片恢复中 ${n} / ${total}`;
+    });
+    const c = await db.countLocal();
+    await alertDialog(`拿回来了：${c.receipts} 张单，${r.photos} 张照片。`, { title: '好了' });
+    startRouter();
+    go('#/home');
+  } catch (e) {
+    console.error(e);
+    if (e.code === 'no_family') { await db.saveSettings({ familyCode: prev }); await refreshSettings(); } // 错的家庭码不留
+    const msg = e.code === 'no_family' ? '找不到这个家庭码，请再检查一次。' : e.userMessage || '要连上网才能拿回资料，请检查网络再试一次。';
+    mount(
+      h('h1', { class: 'title' }, '拿不回资料'),
+      h('p', { class: 'big-text' }, msg),
+      h('div', { class: 'stack' },
+        btn('再试一次', () => (e.code === 'no_family' ? showEnterCode((c2) => restoreWith(c2, onBack), onBack) : restoreWith(code, onBack)), 'primary big'),
+        e.code === 'no_family' ? btn('返回', onBack, 'plain big') : btn('先进去用，有网会自动拿回', () => startRouter(), 'plain big')));
+  }
+}
+
+// 显示新家庭码：5 秒后才能按「我已经存好了」，再确认一次
+function showNewCode(code, onDone, onBack) {
+  const okBtn = btn('', null, 'primary big');
+  okBtn.disabled = true;
+  let left = 5;
+  const paint = () => { okBtn.textContent = left > 0 ? `请先存好（${left}）` : '我已经存好了'; };
+  paint();
+  const timer = setInterval(() => {
+    left--;
+    paint();
+    if (left <= 0) { clearInterval(timer); okBtn.disabled = false; }
+  }, 1000);
+  okBtn.addEventListener('click', async () => {
+    const ok = await confirmDialog({ title: '真的存好了吗？', text: '换手机或手机坏了，要靠这串家庭码才能找回资料。', ok: '存好了', cancel: '再看一下' });
+    if (ok) { try { await onDone(code); } catch (e) { showError(e); } }
+  });
+  mount(
+    onBack ? topBar('新的家庭码', () => { clearInterval(timer); onBack(); }) : h('h1', { class: 'title' }, '这是你家的家庭码'),
+    h('div', { class: 'stack' },
+      h('div', { class: 'code-box' }, sync.formatFamilyCode(code)),
+      btn('复制家庭码', () => copyText(code), 'plain'),
+      h('div', { class: 'hint' }, '请把它抄在纸上，或截图保存，或发给家人保管。换手机时要用它找回资料。'),
+      okBtn));
+}
+
+function showEnterCode(onDone, onBack) {
+  const input = h('input', { type: 'text', class: 'big-input', placeholder: '把家庭码贴在这里', autocomplete: 'off', autocapitalize: 'characters' });
+  const submit = async () => {
+    const code = sync.normalizeFamilyCode(input.value);
+    if (!sync.isValidFamilyCode(code)) return alertDialog('这个家庭码不对，请再检查一次（至少 20 个字）。');
+    try { await onDone(code); } catch (e) { showError(e); }
+  };
+  mount(topBar('输入家庭码', onBack), h('div', { class: 'stack' }, input, btn('确定', submit, 'primary big')));
+  setTimeout(() => input.focus(), 60);
+}
+
+// ═════════ 应用锁 ═════════
+async function hashPin(pin, salt) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(salt + ':' + pin));
+  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+const randomSalt = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+
+function showLock(onOk) {
+  let pin = '';
+  const dots = h('div', { class: 'pin-dots' });
+  const paint = () => { dots.textContent = '●'.repeat(pin.length) + '○'.repeat(4 - pin.length); };
+  const check = async () => {
+    const s = state.settings;
+    if ((await hashPin(pin, s.pinSalt)) === s.pinHash) return onOk();
+    pin = '';
+    paint();
+    toast('密码不对，再试一次', 'error');
+  };
+  paint();
+  mount(
+    h('h1', { class: 'title' }, '请输入密码'), dots,
+    keypad((k) => {
+      if (k === 'back') pin = pin.slice(0, -1);
+      else if (k === 'clear') pin = '';
+      else if (/^\d$/.test(k) && pin.length < 4) pin += k;
+      paint();
+      if (pin.length === 4) setTimeout(check, 150);
+    }, { dot: false }),
+    h('div', { style: 'margin-top:24px' }, btn('忘记密码？用家庭码开', async () => {
+      const v = await textPrompt({ title: '请输入家庭码' });
+      if (v == null) return;
+      if (sync.normalizeFamilyCode(v) !== state.settings.familyCode) return alertDialog('家庭码不对');
+      await db.saveSettings({ pinHash: null, pinSalt: null });
+      await refreshSettings();
+      await alertDialog('已经打开，应用锁也关掉了。要的话可以到「设定」重新开。');
+      onOk();
+    }, 'plain')));
+}
+
+// ═════════ 主页 ═════════
+async function pageHome(show) {
+  const st = await sync.getStatus();
+  const dot = { synced: 'green', pending: 'yellow', offline: 'grey' }[st.state];
+  const label = st.state === 'synced' ? '已同步' : st.state === 'pending' ? `待同步 ${st.pending} 笔` : '离线';
+  const ro = readOnly();
+  const queue = ro ? [] : await ocr.getQueue();
+  show(
+    queue.length ? btn(`📷 还有 ${queue.length} 张照片没核对`, () => go('#/batch'), 'queue-btn') : null,
+    h('div', { class: 'home-top' },
+      h('button', {
+        type: 'button', class: 'status',
+        onclick: async () => {
+          if ((await sync.syncNow()) === 'disabled') toast('现在资料只存在这台手机里');
+          route();
+        },
+      }, h('span', { class: 'dot ' + dot }), label),
+      btn('设定', () => go('#/settings'), 'small-btn')),
+    ro ? h('div', { class: 'hint', style: 'margin-bottom:12px' }, '只读模式：只能看，不能改') : null,
+    h('div', { class: 'home-grid' + (ro ? ' ro' : '') },
+      ro ? null : btn('开新单', () => go('#/new'), 'home-btn primary'),
+      btn('看记录', () => go('#/records'), 'home-btn'),
+      ro ? null : btn('渔船管理', () => go('#/boats'), 'home-btn'),
+      btn('月结', () => go('#/monthly'), 'home-btn')));
+}
+
+// ═════════ 开新单 ═════════
+async function pageNewBoat(show) {
+  if (await receipts.loadDraft()) return go('#/edit'); // 上次没做完的单，直接接着做
+  const list = await boats.listBoats(false);
+  if (!list.length) {
+    return show(topBar('开新单', () => go('#/home')),
+      h('p', { class: 'big-text' }, '还没有渔船。'), btn('去新增渔船', () => go('#/boats'), 'primary'));
+  }
+  const last = state.settings?.lastBoatId;
+  show(
+    topBar('开新单', () => go('#/home')),
+    h('p', { class: 'step' }, '第 1 步：这张单是哪艘船的？'),
+    h('div', { class: 'stack' }, list.map((b) =>
+      btn([b.name, b.id === last ? h('span', { class: 'tag green' }, '上次') : null], () => go('#/new/' + b.id), 'boat-btn' + (b.id === last ? ' last' : ''))),
+      ocr.isAvailable() ? h('div', { style: 'margin-top:24px' }, btn('📷 一次拍很多张单（可以不同船）', () => go('#/batch'), 'plain')) : null));
+}
+
+async function pageNewMode(show, boatId) {
+  const b = await boats.getBoat(boatId);
+  if (!b || b.deleted) return go('#/new');
+  show(
+    topBar(b.name, () => go('#/new')),
+    h('p', { class: 'step' }, '第 2 步：怎么输入？'),
+    h('div', { class: 'row2 mode' },
+      btn([h('span', { class: 'mode-icon' }, '📷'), '拍照算'], () => {
+        if (!ocr.isAvailable()) return alertDialog('拍照识别还没设定好，请先用「手动输入」。');
+        go('#/photo/' + b.id);
+      }),
+      btn([h('span', { class: 'mode-icon' }, '✏️'), '手动输入'], () => startManualDraft(b), 'primary')));
+}
+
+// 手动输入这条路永远保留；识别失败时把已存好的照片一起挂上
+async function startManualDraft(b, photoId = null) {
+  const d = await receipts.newDraft(b, 'manual', photoId);
+  await receipts.saveDraft(d);
+  go('#/edit');
+}
+
+// 拍照前提示 → 打开相机
+async function pagePhoto(show, boatId) {
+  const b = await boats.getBoat(boatId);
+  if (!b || b.deleted) return go('#/new');
+  const take = async () => {
+    const file = await pickFile('image/*', 'environment');
+    if (file) runOcr(b, file);
+  };
+  show(
+    topBar('拍照算', () => go('#/new/' + b.id)),
+    h('div', { class: 'stack' },
+      h('div', { class: 'hint photo-tip' }, '把单据放平，光线要够，拍到整张'),
+      h('p', { class: 'big-text' }, '拍好后会自动认鱼名和数量，单价照这艘船以前的价钱带出来。'),
+      btn([h('span', { class: 'mode-icon' }, '📷'), '拍照'], take, 'primary mode-big'),
+      btn('一次拍很多张单', () => go('#/batch'), 'plain'),
+      btn('不拍了，手动输入', () => startManualDraft(b), 'plain')));
+}
+
+// 压缩 → 存照片 → 识别 → 草稿 → 开单页；任何一步失败都转手动，绝不卡住
+async function runOcr(b, file) {
+  const close = openLayer([h('div', { class: 'spinner' }), h('p', { class: 'big-text' }, '正在看单据…'), h('p', { class: 'dlg-text' }, '最多等 20 秒')]);
+  let photoId = null;
+  try {
+    const img = await ocr.compressImage(file);
+    photoId = await ocr.savePhoto(img);
+    const items = await boats.listItems(b.id);
+    const lines = await ocr.recognize(img.blob, items);
+    await receipts.saveDraft(await ocr.toDraft(b, photoId, lines));
+    close();
+    go('#/edit');
+  } catch (e) {
+    console.error(e);
+    close();
+    mount(
+      h('h1', { class: 'title' }, '识别不到，请手动输入'),
+      e.userMessage ? h('div', { class: 'hint' }, e.userMessage) : null,
+      h('p', { class: 'big-text' }, photoId ? '照片已经存好，会挂在这张单上，可以对着照片输入。' : '可能是没网，或者照片看不清。'),
+      h('div', { class: 'stack' },
+        btn('✏️ 手动输入', () => startManualDraft(b, photoId), 'primary big'),
+        btn('再拍一次', () => route(), 'plain big')));
+  }
+}
+
+// ═════════ 一次拍很多张 ═════════
+// 拍好的照片马上存进手机、排进待核对清单，背景一张张识别（不知道是哪艘船，所以用全部渔船的鱼名去认）
+// 核对时才选船，再按那艘船的鱼名表对应；保存后从清单拿掉。照片永远留着
+async function pageBatch(show) {
+  const queue = await ocr.getQueue();
+  const addFiles = async (files) => {
+    if (!files.length) return;
+    const close = openLayer([h('div', { class: 'spinner' }), h('p', { class: 'big-text' }, `正在存照片…（${files.length} 张）`)]);
+    try {
+      for (const f of files) await ocr.addToQueue(await ocr.savePhoto(await ocr.compressImage(f)));
+    } catch (e) {
+      showError(e);
+    } finally {
+      close();
+    }
+    ocr.processQueue(onQueueChange);
+    route();
+  };
+  const review = async (q) => {
+    if (await receipts.loadDraft()) {
+      await alertDialog('还有一张单没做完，先把那张保存或放弃。');
+      return go('#/edit');
+    }
+    const list = await boats.listBoats(false);
+    const last = state.settings?.lastBoatId;
+    const boatId = await chooseDialog({ title: '这张单是哪艘船的？', options: list.map((b) => ({ label: b.name, value: b.id, mark: b.id === last })) });
+    if (!boatId) return;
+    const b = list.find((x) => x.id === boatId);
+    let d;
+    try {
+      d = await ocr.toDraft(b, q.photoId, ocr.validateOcr(q.raw, await boats.listItems(b.id)));
+    } catch {
+      d = await receipts.newDraft(b, 'manual', q.photoId); // 认出来的东西不能用，就手动对着照片输入
+    }
+    await receipts.saveDraft(d);
+    go('#/edit');
+  };
+  const remove = async (q) => {
+    const ok = await confirmDialog({ title: '从清单拿掉这张照片？', text: '照片还是会存在手机里，只是不用开单。', ok: '拿掉', danger: true });
+    if (!ok) return;
+    await ocr.removeFromQueue(q.photoId);
+    undoBar('已拿掉这张照片', async () => { await ocr.addToQueue(q.photoId, q); route(); });
+    route();
+  };
+  const label = { waiting: '排队等认…', working: '正在认…', done: '认好了，请核对', failed: '认不出来，请手动输入' };
+  const rows = [];
+  for (const q of queue) {
+    const url = await photoUrl(q.photoId);
+    rows.push(h('div', { class: 'card stack' },
+      url ? h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(url) }, h('img', { src: url, class: 'thumb', alt: '单据照片' })) : null,
+      h('div', { class: 'hint' + (q.status === 'failed' ? ' red' : '') }, label[q.status] || ''),
+      q.error ? h('p', null, q.error) : null,
+      q.status === 'done' ? btn('核对这张', () => review(q), 'primary big') : null,
+      q.status === 'failed' ? btn('✏️ 对着照片手动输入', () => review({ ...q, raw: null }), 'primary') : null,
+      q.status === 'failed' ? btn('再认一次', async () => { await ocr.retryQueue(q.photoId); ocr.processQueue(onQueueChange); route(); }, 'plain') : null,
+      btn('从清单拿掉', () => remove(q), 'danger-outline')));
+  }
+  show(
+    topBar('一次拍很多张', () => go('#/home')),
+    h('div', { class: 'stack' },
+      h('div', { class: 'hint photo-tip' }, '把单据放平，光线要够，拍到整张'),
+      h('div', { class: 'row2' },
+        btn([h('span', { class: 'mode-icon' }, '📷'), '拍一张'], async () => { const f = await pickFile('image/*', 'environment'); if (f) addFiles([f]); }, 'primary mode-big'),
+        btn([h('span', { class: 'mode-icon' }, '🖼️'), '从相册选'], async () => addFiles(await pickFiles('image/*')), 'plain mode-big')),
+      h('p', { class: 'big-text' }, queue.length ? `还有 ${queue.length} 张要核对` : '拍好的单会排在这里，一张张核对'),
+      rows));
+}
+
+// 看大图：可以放大，手机上也可以两指放大
+function showPhoto(url) {
+  const img = h('img', { src: url, class: 'photo-big', alt: '单据照片' });
+  const close = openLayer([
+    img,
+    h('div', { class: 'row2' }, btn('放大 / 缩小', () => img.classList.toggle('zoom'), 'plain'), btn('关闭', () => close(), 'primary')),
+  ], { full: true });
+}
+
+async function photoUrl(photoId) {
+  const p = photoId ? await db.dbGet('photos', photoId) : null;
+  if (!p?.data) return null;
+  const url = URL.createObjectURL(new Blob([p.data], { type: p.mime || 'image/jpeg' }));
+  objectUrls.push(url);
+  return url;
+}
+
+// 开单页（新单和改单共用；阶段二的拍照核对也走这一页）
+async function pageEdit(show) {
+  const d = await receipts.loadDraft();
+  if (!d) return go('#/home');
+  const items = await boats.listItems(d.boatId, { byUsage: true });
+  const save = () => receipts.saveDraft(d).catch(showError); // 每个改动都存草稿
+
+  const totalNum = h('span');
+  const linesBox = h('div', { class: 'stack' });
+  const linesTitle = h('h2', { class: 'sec' });
+  const noBtn = btn('', async () => {
+    const v = await numberPrompt({ title: '单号', value: d.no, kind: 'int' });
+    if (v === null) return;
+    d.no = v;
+    paintNo();
+    save();
+  }, 'small-btn');
+  const paintNo = () => { noBtn.textContent = `单号 ${d.no || '（没填）'} ✎`; };
+
+  const afterChange = () => { paint(); save(); };
+
+  const delLine = async (i) => {
+    const l = d.lines[i];
+    const ok = await confirmDialog({
+      title: `删掉「${l.itemName}」这一行？`,
+      text: `${lineCalc(l)} = RM ${formatRM(l.amountCents)}`,
+      ok: '删掉', danger: true,
+    });
+    if (!ok) return;
+    d.lines.splice(i, 1);
+    afterChange();
+    const draftId = d.draftId;
+    undoBar(`已删掉「${l.itemName}」`, async () => {
+      const cur = await receipts.loadDraft();
+      if (!cur || cur.draftId !== draftId) return;
+      cur.lines.splice(Math.min(i, cur.lines.length), 0, l);
+      await receipts.saveDraft(cur);
+      if (location.hash === '#/edit') route();
+    });
+  };
+
+  // 拍照单：白底 = 有把握；黄底 = 可能不对；红底 = 必须点开处理
+  const lineRow = (l, i) => {
+    const st = receipts.lineState(l);
+    return h('div', { class: 'line' },
+      h('button', { type: 'button', class: 'line-main ' + st, onclick: () => openLineEditor(d, { id: l.itemId, name: l.itemName }, i, afterChange) },
+        h('div', { class: 'line-name' }, `${i + 1}. ${l.itemId ? l.itemName : '没认出的鱼名'}`),
+        l.rawText && (!l.itemId || l.rawText !== l.itemName) ? h('div', { class: 'line-raw' }, `图上写：${l.rawText}`) : null,
+        h('div', { class: 'line-calc' }, lineCalc(l)),
+        st === 'red' ? h('div', { class: 'line-warn' }, redReason(l)) : st === 'yellow' ? h('div', { class: 'line-warn' }, '可能不对，请看一下') : null,
+        h('div', { class: 'money' }, `RM ${formatRM(l.amountCents)}`)),
+      h('button', { type: 'button', class: 'line-del', 'aria-label': '删掉这一行', onclick: () => delLine(i) }, '✕'));
+  };
+
+  function paint() {
+    totalNum.textContent = formatRM(sumTotal(d.lines));
+    linesTitle.textContent = `已经加的（${d.lines.length} 行）`;
+    linesBox.replaceChildren(...(d.lines.length ? d.lines.map(lineRow) : [h('p', { class: 'big-text' }, '点上面的鱼名开始加。')]));
+  }
+
+  const plus = btn('＋ 新鱼名', async () => {
+    const name = await textPrompt({ title: '新鱼名叫什么？' });
+    if (!name) return;
+    try {
+      const it = await boats.addItem(d.boatId, name);
+      grid.insertBefore(btn(it.name, () => openLineEditor(d, it, null, afterChange), 'tile'), plus);
+      openLineEditor(d, it, null, afterChange);
+    } catch (e) { showError(e); }
+  }, 'tile plus');
+  const grid = h('div', { class: 'grid3' }, items.map((it) => btn(it.name, () => openLineEditor(d, it, null, afterChange), 'tile')), plus);
+
+  const discard = async () => {
+    const ok = await confirmDialog({ title: d.editingId ? '不改了吗？' : '放弃这张单？', text: d.editingId ? '刚才的修改都不要了，旧单保持原样。' : '已经加的鱼都会不见。', ok: d.editingId ? '不改了' : '放弃', danger: true });
+    if (!ok) return;
+    const backup = structuredClone(d);
+    await receipts.clearDraft();
+    undoBar(d.editingId ? '已取消修改' : '已放弃这张单', async () => { await receipts.saveDraft(backup); go('#/edit'); });
+    go(d.editingId ? '#/receipt/' + d.editingId : '#/home');
+  };
+
+  paintNo();
+  const isPhoto = d.source === 'photo';
+  const thumbUrl = await photoUrl(d.photoId);
+  show(
+    h('div', { class: 'sticky-top' },
+      h('div', { class: 'edit-head' },
+        btn('‹ 返回', () => {
+          if (d.lines.length) toast('这张单帮你存着，下次点「开新单」会接着做');
+          go(d.editingId ? '#/receipt/' + d.editingId : '#/home');
+        }, 'back'),
+        h('div', { class: 'boat-name' }, d.boatName), noBtn),
+      dateBar(d.date, (v) => { d.date = v; save(); }),
+      h('div', { class: 'total' }, h('span', { class: 'total-label' }, '总共 '), 'RM ', totalNum)),
+    d.editingId ? h('div', { class: 'hint' }, '你正在修改一张旧单') : null,
+    thumbUrl ? h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(thumbUrl) },
+      h('img', { src: thumbUrl, class: 'thumb', alt: '单据照片' }), h('div', null, '点照片看大图')) : null,
+    isPhoto ? h('div', { class: 'hint' }, '请对着照片一行一行看。红色的一定要点开处理。') : null,
+    // 拍照单先看识别出来的行，漏了的再从下面加
+    isPhoto ? [linesTitle, linesBox, h('h2', { class: 'sec' }, '漏了的鱼，点这里加一行'), grid]
+      : [h('h2', { class: 'sec' }, '点鱼名加一行'), grid, linesTitle, linesBox],
+    h('div', { style: 'margin-top:24px' }, btn(d.editingId ? '不改了' : '放弃这张单', discard, 'danger-outline')),
+    h('div', { class: 'bottom-bar' }, btn(isPhoto ? '全部正确，保存' : '保存这张单', () => {
+      const errs = receipts.validateDraft(d);
+      if (errs.length) return alertDialog(errs[0]);
+      go('#/confirm');
+    }, 'primary big')));
+  paint();
+}
+
+// 输入一行：大字鱼名、数量、单价（自动带价）、实时金额、大数字键盘
+// 红行写清楚为什么要核对
+function redReason(l) {
+  if (!l.checked && l.priceCents && receipts.priceDiffers(l)) return `单上写 RM ${formatRM(l.photoPriceCents)}，以前是 RM ${formatRM(l.priceCents)}，请点开核对`;
+  if (!l.checked && l.priceCents && l.priceFromPhoto) return '单价是照片上读的，请点开核对';
+  return '请点开核对';
+}
+const lineCalc = (l) => `${l.qtyMilli ? formatQty(l.qtyMilli) : '？'} 公斤 × RM ${l.priceCents ? formatRM(l.priceCents) : '？'}`;
+const priceOf = async (d, itemId) => (await prices.getPriceAsOf(d.boatId, itemId, d.date))?.priceCents ?? null; // 单据日期当天有效的价格
+
+// 弹出这艘船的鱼名表让她选
+// 拍照单还可以一键把图上的写法建成新鱼名（例如分等级的「各里②」）
+async function chooseItem(boatId, rawText) {
+  const items = await boats.listItems(boatId, { byUsage: true });
+  const newName = String(rawText ?? '').replace(/[（(]\s*\d+\s*只\s*[)）]/g, '').trim(); // 「(6只)」是只数，不是鱼名
+  const NEW = '\u0000new';
+  const options = items.map((i) => ({ label: i.name, value: i.id }));
+  if (newName && !items.some((i) => i.name === newName)) options.unshift({ label: `＋ 新增「${newName}」`, value: NEW, mark: true });
+  const id = await chooseDialog({ title: rawText ? `图上写「${rawText}」，是哪条鱼？` : '是哪条鱼？', options });
+  if (id !== NEW) return id ? items.find((i) => i.id === id) : null;
+  try {
+    const it = await boats.addItem(boatId, newName);
+    toast(`已新增鱼名「${it.name}」`);
+    return it;
+  } catch (e) {
+    showError(e);
+    return null;
+  }
+}
+
+let editorOpening = false; // 防止连按两下开出两层
+async function openLineEditor(d, item, idx, onDone) {
+  if (editorOpening || document.querySelector('.layer')) return;
+  editorOpening = true;
+  try {
+    const existing = idx != null ? d.lines[idx] : null;
+    let cur = item;
+    if (!cur.id) { // 识别没认出鱼名：先选是哪条鱼
+      cur = await chooseItem(d.boatId, existing?.rawText);
+      if (!cur) return;
+    }
+    lineEditor(d, cur, await priceOf(d, cur.id), existing, idx, onDone);
+  } finally {
+    editorOpening = false;
+  }
+}
+
+function lineEditor(d, item, ref, existing, idx, onDone) {
+  const isPhotoLine = !!existing?.confidence;
+  const prevInDraft = [...d.lines].reverse().find((l) => l.itemId === item.id && l !== existing);
+  const startPrice = existing?.priceCents ?? prevInDraft?.priceCents ?? ref;
+  const f = {
+    qty: { str: existing?.qtyMilli ? formatQty(existing.qtyMilli) : '', fresh: !!existing?.qtyMilli },
+    price: { str: startPrice != null ? formatRM(startPrice) : '', fresh: startPrice != null }, // fresh：第一下按数字 = 整个换掉
+  };
+  let active = 'qty';
+  let priceTyped = false;
+
+  // 拍照的行：鱼名可以点，换成别的鱼（保存时会自动学会这个写法）
+  const nameEl = h('span');
+  const nameBox = isPhotoLine
+    ? h('div', { class: 'stack' },
+      btn([nameEl, h('span', { class: 'tag yellow' }, '换鱼名')], async () => {
+        const it = await chooseItem(d.boatId, existing.rawText);
+        if (!it) return;
+        item = it;
+        ref = await priceOf(d, it.id);
+        if (!priceTyped) { f.price.str = ref != null ? formatRM(ref) : ''; f.price.fresh = ref != null; }
+        paint();
+      }, 'le-name-btn'),
+      existing.rawText ? h('div', { class: 'line-raw', style: 'text-align:center' }, `图上写：${existing.rawText}`) : null)
+    : h('div', { class: 'le-name' }, nameEl);
+
+  const qtyVal = h('div', { class: 'fval' });
+  const priceVal = h('div', { class: 'fval' });
+  const qtyBox = h('button', { type: 'button', class: 'field', onclick: () => { active = 'qty'; paint(); } }, h('div', { class: 'flabel' }, '数量（公斤）'), qtyVal);
+  const priceBox = h('button', { type: 'button', class: 'field', onclick: () => { active = 'price'; paint(); } }, h('div', { class: 'flabel' }, '单价（RM）'), priceVal);
+  const amountEl = h('div', { class: 'amount-live' });
+  const msg = h('div', { class: 'stack' });
+  const addBtn = btn(existing ? '改好了' : '加入', add, 'primary big');
+
+  function paint() {
+    const q = parseQty(f.qty.str);
+    const p = parseMoney(f.price.str);
+    const amt = q && p ? lineAmount(q, p) : 0;
+    nameEl.textContent = item.name;
+    qtyVal.textContent = f.qty.str || '点这里填';
+    qtyVal.classList.toggle('empty', !f.qty.str);
+    priceVal.textContent = f.price.str || '点这里填';
+    priceVal.classList.toggle('empty', !f.price.str);
+    qtyBox.classList.toggle('active', active === 'qty');
+    priceBox.classList.toggle('active', active === 'price');
+    priceBox.classList.toggle('missing', !p);
+    amountEl.textContent = `= RM ${formatRM(amt)}`;
+    const hints = [];
+    if (ref == null && !p) hints.push(h('div', { class: 'hint red' }, '这条鱼还没有价钱，请点「单价」填'));
+    else if (!p) hints.push(h('div', { class: 'hint red' }, '请点「单价」填价钱'));
+    if (existing?.priceFromPhoto && !existing.checked && !priceTyped && p) hints.push(h('div', { class: 'hint' }, '这条鱼以前没有价钱，单价是从照片读的，请对一下'));
+    const photoP = existing?.photoPriceCents;
+    if (photoP != null && p !== photoP) {
+      hints.push(h('div', { class: 'hint stack' }, `单上好像写 RM ${formatRM(photoP)}，请对一下照片`,
+        btn(`用单上的价 RM ${formatRM(photoP)}`, () => { f.price.str = formatRM(photoP); f.price.fresh = true; priceTyped = true; paint(); }, 'plain')));
+    }
+    if (p && ref != null && priceJump(p, ref)) hints.push(h('div', { class: 'hint' }, `上次是 RM ${formatRM(ref)}，确定吗？`));
+    if (q && p && amt <= 0) hints.push(h('div', { class: 'hint red' }, '金额是 0，请检查数量和单价'));
+    if (!q && p) hints.push(h('div', { class: 'hint' }, '请填数量'));
+    msg.replaceChildren(...hints);
+    addBtn.disabled = !(q && p && amt > 0);
+  }
+
+  function add() {
+    const q = parseQty(f.qty.str);
+    const p = parseMoney(f.price.str);
+    if (!(q && p && lineAmount(q, p) > 0)) return;
+    const line = existing
+      ? { ...existing, itemId: item.id, itemName: item.name, qtyMilli: q, priceCents: p, amountCents: lineAmount(q, p), checked: true }
+      : receipts.makeLine(item, q, p);
+    if (existing) d.lines[idx] = line;
+    else d.lines.push(line);
+    close();
+    onDone();
+    toast(`${existing ? '已改好' : '已加入'}　${item.name}　RM ${formatRM(line.amountCents)}`);
+  }
+
+  const kp = keypad((k) => {
+    const fld = f[active];
+    let cur = fld.str;
+    if (fld.fresh) { fld.fresh = false; if (k !== 'back') cur = ''; }
+    fld.str = typeKey(cur, k, active);
+    if (active === 'price') priceTyped = true;
+    paint();
+  });
+
+  const close = openLayer([
+    nameBox,
+    h('div', { class: 'row2' }, qtyBox, priceBox),
+    amountEl, msg, kp,
+    h('div', { class: 'row2' }, btn('取消', () => close(), 'plain'), addBtn),
+  ], { full: true });
+  paint();
+}
+
+// 大字确认页
+function receiptView(r) {
+  return h('div', { class: 'receipt-view' },
+    h('div', { class: 'rv-head' },
+      h('div', null, '渔船：', h('b', null, r.boatName)),
+      h('div', null, '日期：', h('b', null, `${formatDateCN(r.date)} ${weekdayCN(r.date)}`)),
+      h('div', null, '单号：', h('b', null, r.no || '（没填）'))),
+    h('div', null, r.lines.map((l, i) => h('div', { class: 'rv-line' },
+      h('div', { class: 'rv-name' }, `${i + 1}. ${l.itemName}`),
+      h('div', { class: 'rv-calc' }, `${formatQty(l.qtyMilli)} 公斤 × RM ${formatRM(l.priceCents)}`),
+      h('div', { class: 'rv-amt money' }, `RM ${formatRM(l.amountCents)}`)))),
+    h('div', { class: 'total-box' }, `总共 RM ${formatRM(sumTotal(r.lines))}`));
+}
+
+async function pageConfirm(show) {
+  const d = await receipts.loadDraft();
+  if (!d) return go('#/home');
+  const errs = receipts.validateDraft(d);
+  if (errs.length) { await alertDialog(errs[0]); return go('#/edit'); }
+  let saving = false;
+  const saveBtn = btn('确认保存', async () => {
+    if (saving) return;
+    saving = true;
+    saveBtn.disabled = true;
+    try {
+      const r = await receipts.commit(d);
+      if (r.photoId) await ocr.removeFromQueue(r.photoId); // 一次拍很多张：这张核对好了
+      await refreshSettings();
+      sync.kick();
+      go('#/saved/' + r.id);
+    } catch (e) {
+      saving = false;
+      saveBtn.disabled = false;
+      showError(e);
+    }
+  }, 'primary big');
+  show(
+    topBar('核对一下', () => go('#/edit')),
+    h('p', { class: 'step' }, '请对一对纸单，都对了就按「确认保存」'),
+    receiptView(d),
+    h('div', { class: 'bottom-bar' }, h('div', { class: 'row2' }, btn('返回修改', () => go('#/edit'), 'plain big'), saveBtn)));
+}
+
+async function pageSaved(show, id) {
+  const r = await receipts.getReceipt(id);
+  if (!r) return go('#/home');
+  const left = (await ocr.getQueue()).length;
+  show(
+    h('h1', { class: 'title green' }, '✓ 已保存'),
+    h('p', { class: 'big-text' }, `${r.boatName}　单号 ${r.no || '（没填）'}`),
+    h('div', { class: 'total-box' }, `总共 RM ${formatRM(r.totalCents)}`),
+    h('div', { class: 'stack' },
+      left ? btn(`核对下一张照片（还有 ${left} 张）`, () => go('#/batch'), 'primary big')
+        : r.editedAt ? btn('看这张单', () => go('#/receipt/' + r.id), 'primary big') : btn('再开一张单', () => go('#/new'), 'primary big'),
+      btn('回主页', () => go('#/home'), 'plain big')));
+}
+
+// ═════════ 看记录 ═════════
+function recordCard(r, dup) {
+  return h('button', { type: 'button', class: 'rec', onclick: () => go('#/receipt/' + r.id) },
+    h('div', { class: 'rec-top' }, h('span', null, `单号 ${r.no || '（没填）'}`), h('span', null, `${formatDateCN(r.date)} ${weekdayCN(r.date)}`)),
+    h('div', { class: 'rec-top' }, h('span', null, r.boatName)),
+    (r.editedAt || dup || r.deleted) ? h('div', { class: 'rec-tags' },
+      r.editedAt ? h('span', { class: 'tag yellow' }, '已修改') : null,
+      dup ? h('span', { class: 'tag yellow' }, '单号重复') : null,
+      r.deleted ? h('span', { class: 'tag red' }, '已删除') : null) : null,
+    h('div', { class: 'money' }, `RM ${formatRM(r.totalCents)}`));
+}
+
+const boatOptions = (list, withAll) => [
+  ...(withAll ? [{ label: '全部渔船', value: '' }] : []),
+  ...list.map((b) => ({ label: b.name + (b.active ? '' : '（已停用）'), value: b.id })),
+];
+
+async function pageRecords(show) {
+  const [all, boatList] = await Promise.all([receipts.listReceipts(), boats.listBoats(true)]);
+  const dup = receipts.findDuplicateNos(all);
+  const list = all.filter((r) => (!state.recBoat || r.boatId === state.recBoat) && monthOf(r.date) === state.recMonth);
+  const total = list.reduce((s, r) => s + r.totalCents, 0);
+  const boatName = state.recBoat ? boatList.find((b) => b.id === state.recBoat)?.name ?? '' : '全部渔船';
+  show(
+    topBar('看记录', () => go('#/home')),
+    h('div', { class: 'stack' },
+      btn(`渔船：${boatName} ▼`, async () => {
+        const v = await chooseDialog({ title: '看哪艘船？', options: boatOptions(boatList, true) });
+        if (v !== null) { state.recBoat = v || null; route(); }
+      }, 'plain'),
+      monthBar(state.recMonth, (v) => { state.recMonth = v; route(); })),
+    h('div', { class: 'summary' }, `${list.length} 张单，总共 `, h('span', { class: 'money green' }, `RM ${formatRM(total)}`)),
+    list.length ? h('div', { class: 'stack' }, list.map((r) => recordCard(r, dup.has(r.id)))) : h('p', { class: 'big-text' }, '这个月没有单。'),
+    h('div', { class: 'stack footer-actions' },
+      btn('🗑 回收站', () => go('#/trash'), 'plain'),
+      btn('导出资料备份', exportDataBackup, 'plain'),
+      btn(`导出 ${formatMonthCN(state.recMonth)} 的照片`, () => exportPhotos(state.recMonth), 'plain'),
+      readOnly() ? null : btn('导入备份', importBackup, 'plain')));
+}
+
+async function exportDataBackup() {
+  try {
+    const data = await db.exportData();
+    await shareOrDownload(new Blob([JSON.stringify(data)], { type: 'application/json' }), `算鱼账资料备份-${todayStr()}.json`);
+  } catch (e) { showError(e); }
+}
+
+async function exportPhotos(month) {
+  try {
+    const r = await db.exportPhotosZip(month);
+    if (!r) return alertDialog(`${formatMonthCN(month)}没有照片。`);
+    await shareOrDownload(r.blob, `算鱼账照片-${month}.zip`);
+    const s = await db.getSettings();
+    await db.saveSettings({ lastPhotoExport: { ...(s.lastPhotoExport || {}), [month]: Date.now() } });
+    toast(`已导出 ${r.count} 张照片`);
+  } catch (e) { showError(e); }
+}
+
+async function importBackup() {
+  const ok = await confirmDialog({ title: '导入备份', text: '只会把备份里比较新的资料加进来，不会删掉现在的资料。', ok: '选文件' });
+  if (!ok) return;
+  const f = await pickFile('.json,.zip,application/json,application/zip');
+  if (!f) return;
+  try {
+    if (/\.zip$/i.test(f.name)) {
+      const r = await db.importPhotosZip(await f.arrayBuffer());
+      await alertDialog(`导入好了：新加照片 ${r.added} 张，已经有的 ${r.skipped} 张没动。`);
+    } else {
+      let obj;
+      try { obj = JSON.parse(await f.text()); } catch { throw new db.UserError('这个文件打不开，可能不是算鱼账的备份'); }
+      const r = await db.importData(obj);
+      await receipts.rebuildAllDerived();
+      await alertDialog(`导入好了：新加 ${r.added} 笔，更新 ${r.updated} 笔，没变 ${r.skipped} 笔。`);
+    }
+    route();
+  } catch (e) { showError(e); }
+}
+
+async function pageReceipt(show, id) {
+  const r = await receipts.getReceipt(id);
+  if (!r) return go('#/records');
+  const url = await photoUrl(r.photoId);
+  const photoEl = url ? h('div', { class: 'stack' },
+    h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(url) },
+      h('img', { class: 'photo', src: url, alt: '单据照片' }), h('div', null, '点照片看大图')),
+    btn('把照片存到手机', async () => {
+      const blob = await (await fetch(url)).blob();
+      await shareOrDownload(blob, `单据照片-${r.date}-${r.boatName}-单号${r.no || '无'}.jpg`);
+    }, 'plain')) : null;
+  const edit = async () => {
+    const cur = await receipts.loadDraft();
+    if (cur && cur.draftId !== r.id) {
+      const ok = await confirmDialog({ title: '还有一张没保存的单', text: '要放弃那张，改这张吗？', ok: '放弃那张', danger: true });
+      if (!ok) return;
+    }
+    await receipts.saveDraft(receipts.draftFromReceipt(r));
+    go('#/edit');
+  };
+  const del = async () => {
+    const ok = await confirmDialog({ title: '删除这张单？', text: `${r.boatName}　单号 ${r.no || '（没填）'}　RM ${formatRM(r.totalCents)}`, ok: '删除', danger: true });
+    if (!ok) return;
+    try {
+      await receipts.deleteReceipt(r.id);
+      undoBar('已删除这张单', async () => { await receipts.restoreReceipt(r.id); route(); });
+      go('#/records');
+    } catch (e) { showError(e); }
+  };
+  show(
+    topBar('单据', () => go(r.deleted ? '#/trash' : '#/records')),
+    h('div', { class: 'stack' },
+      r.deleted ? h('div', { class: 'hint red' }, '这张单已经删掉，在回收站里') : null,
+      r.editedAt ? h('div', { class: 'hint' }, `这张单在 ${formatDateTime(r.editedAt)} 改过`) : null,
+      receiptView(r), photoEl,
+      readOnly() || r.deleted ? null : btn('修改这张单', edit, 'plain big'),
+      readOnly() || r.deleted ? null : btn('删除这张单', del, 'danger-outline')));
+}
+
+async function pageTrash(show) {
+  const list = await receipts.listTrash();
+  show(
+    topBar('回收站', () => go('#/records')),
+    h('p', { class: 'step' }, `这里有 ${receipts.TRASH_DAYS} 天内删掉的单，可以还原。`),
+    list.length ? h('div', { class: 'stack' }, list.map((r) => h('div', { class: 'card stack' },
+      h('div', { class: 'rec-top' }, h('span', null, `单号 ${r.no || '（没填）'}`), h('span', null, formatDateCN(r.date))),
+      h('div', { class: 'rec-top' }, h('span', null, r.boatName), h('span', { class: 'money' }, `RM ${formatRM(r.totalCents)}`)),
+      h('div', null, `删掉的时间：${formatDateTime(r.updatedAt)}`),
+      readOnly() ? null : btn('还原这张单', async () => {
+        try { await receipts.restoreReceipt(r.id); toast('已还原'); route(); } catch (e) { showError(e); }
+      }, 'primary')))) : h('p', { class: 'big-text' }, '回收站是空的。'));
+}
+
+// ═════════ 渔船管理 ═════════
+async function pageBoats(show) {
+  const list = await boats.listBoats(true);
+  const move = async (id, dir) => { try { await boats.moveBoat(id, dir); route(); } catch (e) { showError(e); } };
+  show(
+    topBar('渔船管理', () => go('#/home')),
+    h('div', { class: 'stack' },
+      btn('＋ 新增渔船', async () => {
+        const name = await textPrompt({ title: '新渔船叫什么名字？', placeholder: '例如：渔船 B' });
+        if (!name) return;
+        try { await boats.addBoat(name); toast('已新增'); route(); } catch (e) { showError(e); }
+      }, 'primary'),
+      list.length ? null : h('p', { class: 'big-text' }, '还没有渔船。'),
+      list.map((b, i) => h('div', { class: 'mgr-row' },
+        btn([b.name, b.active ? null : h('span', { class: 'tag red' }, '已停用')], () => go('#/boat/' + b.id), 'mgr-name'),
+        h('div', { class: 'updown' },
+          h('button', { type: 'button', class: 'btn ud', 'aria-label': '往上', disabled: i === 0, onclick: () => move(b.id, -1) }, '▲'),
+          h('button', { type: 'button', class: 'btn ud', 'aria-label': '往下', disabled: i === list.length - 1, onclick: () => move(b.id, 1) }, '▼'))))));
+}
+
+async function pageBoat(show, id) {
+  const b = await boats.getBoat(id);
+  if (!b || b.deleted) return go('#/boats');
+  const [items, priceMap] = await Promise.all([boats.listItems(id, { includeInactive: true }), prices.currentPricesForBoat(id)]);
+  const move = async (itemId, dir) => { try { await boats.moveItem(id, itemId, dir); route(); } catch (e) { showError(e); } };
+  const toggleActive = async () => {
+    if (b.active) {
+      const ok = await confirmDialog({ title: `停用「${b.name}」？`, text: '停用后开单时不会出现这艘船，旧单都还在。', ok: '停用', danger: true });
+      if (!ok) return;
+      await boats.setBoatActive(id, 0);
+      undoBar(`已停用「${b.name}」`, async () => { await boats.setBoatActive(id, 1); route(); });
+    } else {
+      await boats.setBoatActive(id, 1);
+      toast('已启用');
+    }
+    route();
+  };
+  show(
+    topBar(b.name, () => go('#/boats')),
+    h('div', { class: 'stack' },
+      b.active ? null : h('div', { class: 'hint red' }, '这艘船已经停用'),
+      h('div', { class: 'row2' },
+        btn('改名', async () => {
+          const name = await textPrompt({ title: '新的船名', value: b.name });
+          if (!name || name === b.name) return;
+          try { await boats.renameBoat(id, name); toast('已改名'); route(); } catch (e) { showError(e); }
+        }, 'plain'),
+        btn(b.active ? '停用这艘船' : '重新启用', toggleActive, b.active ? 'danger-outline' : 'primary')),
+      h('h2', { class: 'sec' }, `鱼名（${items.length} 个）`),
+      btn('＋ 新鱼名', async () => {
+        const name = await textPrompt({ title: '新鱼名叫什么？' });
+        if (!name) return;
+        try { await boats.addItem(id, name); toast('已新增'); route(); } catch (e) { showError(e); }
+      }, 'primary'),
+      items.map((it, i) => {
+        const pr = priceMap.get(it.id);
+        return h('div', { class: 'mgr-row' },
+          btn([
+            h('span', null, it.name, it.active ? null : h('span', { class: 'tag red', style: 'margin-left:8px' }, '已停用')),
+            h('span', { class: 'mgr-sub' }, pr ? `RM ${formatRM(pr.priceCents)}（${formatDateCN(pr.from)}起）` : '还没有价钱'),
+          ], () => go('#/item/' + it.id), 'mgr-name'),
+          h('div', { class: 'updown' },
+            h('button', { type: 'button', class: 'btn ud', 'aria-label': '往上', disabled: i === 0, onclick: () => move(it.id, -1) }, '▲'),
+            h('button', { type: 'button', class: 'btn ud', 'aria-label': '往下', disabled: i === items.length - 1, onclick: () => move(it.id, 1) }, '▼')));
+      })));
+}
+
+async function pageItem(show, id) {
+  const it = await boats.getItem(id);
+  if (!it || it.deleted) return go('#/boats');
+  const boat = await boats.getBoat(it.boatId);
+  const history = await prices.getPriceHistory(it.boatId, it.id);
+  const toggleActive = async () => {
+    if (it.active) {
+      const ok = await confirmDialog({ title: `停用「${it.name}」？`, text: '停用后开单时不会出现这个鱼名，旧单都还在。', ok: '停用', danger: true });
+      if (!ok) return;
+      await boats.setItemActive(id, 0);
+      undoBar(`已停用「${it.name}」`, async () => { await boats.setItemActive(id, 1); route(); });
+    } else {
+      await boats.setItemActive(id, 1);
+      toast('已启用');
+    }
+    route();
+  };
+  const delAlias = async (a) => {
+    const ok = await confirmDialog({ title: `删掉写法「${a.text}」？`, ok: '删掉', danger: true });
+    if (!ok) return;
+    try {
+      const removed = await boats.removeAlias(id, a.text);
+      if (removed) undoBar(`已删掉「${a.text}」`, async () => { await boats.restoreAlias(id, removed); route(); });
+      route();
+    } catch (e) { showError(e); }
+  };
+  show(
+    topBar(it.name, () => go('#/boat/' + it.boatId)),
+    h('div', { class: 'stack' },
+      h('p', null, `渔船：${boat?.name ?? ''}`),
+      it.active ? null : h('div', { class: 'hint red' }, '这个鱼名已经停用'),
+      h('div', { class: 'row2' },
+        btn('改名', async () => {
+          const name = await textPrompt({ title: '新的鱼名', value: it.name });
+          if (!name || name === it.name) return;
+          try { await boats.renameItem(id, name); toast('已改名'); route(); } catch (e) { showError(e); }
+        }, 'plain'),
+        btn(it.active ? '停用' : '重新启用', toggleActive, it.active ? 'danger-outline' : 'primary')),
+
+      section('这艘船的其他写法',
+        h('p', null, '同一种鱼，这艘船单上可能写成别的名字。'),
+        it.aliases.length ? it.aliases.map((a) => h('div', { class: 'alias' },
+          h('span', { class: 'text' }, a.text),
+          a.auto ? h('span', { class: 'tag yellow' }, '自动学习') : null,
+          h('button', { type: 'button', class: 'line-del', 'aria-label': '删掉这个写法', onclick: () => delAlias(a) }, '✕'))) : h('p', null, '还没有'),
+        btn('＋ 加一个写法', async () => {
+          const text = await textPrompt({ title: `「${it.name}」还会写成什么？` });
+          if (!text) return;
+          try { await boats.addAlias(id, text); toast('已加上'); route(); } catch (e) { showError(e); }
+        }, 'plain')),
+
+      section('标准名（可以不填）',
+        h('p', null, '以后要把几艘船的同一种鱼合起来算时用。'),
+        h('p', null, `现在：${it.canonicalName || '没填'}`),
+        btn('改标准名', async () => {
+          const v = await textPrompt({ title: '标准名', value: it.canonicalName || '', hint: '空着按确定 = 不填' });
+          if (v === null) return;
+          await boats.setCanonicalName(id, v);
+          route();
+        }, 'plain')),
+
+      section('价格历史',
+        history.length ? history.map((r) => h('div', { class: 'hist' },
+          h('b', null, `RM ${formatRM(r.priceCents)}`),
+          h('span', null, r.from === r.to ? formatDateCN(r.from) : `${formatDateCN(r.from)} ~ ${formatDateCN(r.to)}`)))
+          : h('p', null, '还没有价钱记录。开单时填了单价就会自动记下来。'))));
+}
+
+// ═════════ 月结 ═════════
+async function pageMonthly(show) {
+  const boatList = await boats.listBoats(true);
+  if (!boatList.length) return show(topBar('月结', () => go('#/home')), h('p', { class: 'big-text' }, '还没有渔船。'));
+  if (!boatList.some((b) => b.id === state.monBoat)) {
+    state.monBoat = boatList.find((b) => b.id === state.settings?.lastBoatId)?.id || boatList[0].id;
+  }
+  const b = boatList.find((x) => x.id === state.monBoat);
+  const list = (await receipts.listReceipts())
+    .filter((r) => r.boatId === b.id && monthOf(r.date) === state.monMonth)
+    .sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : (x.savedAt || 0) - (y.savedAt || 0)));
+  const total = list.reduce((s, r) => s + r.totalCents, 0);
+  const text = [
+    `${b.name}　${formatMonthCN(state.monMonth)}`,
+    '──────────',
+    ...list.map((r) => `${formatDateCN(r.date)}　单号 ${r.no || '—'}　RM ${formatRM(r.totalCents)}`),
+    '──────────',
+    `共 ${list.length} 张单`,
+    `总共 RM ${formatRM(total)}`,
+  ].join('\n');
+  show(
+    topBar('月结', () => go('#/home')),
+    h('div', { class: 'stack' },
+      btn(`渔船：${b.name} ▼`, async () => {
+        const v = await chooseDialog({ title: '哪艘船？', options: boatOptions(boatList, false) });
+        if (v) { state.monBoat = v; route(); }
+      }, 'plain'),
+      monthBar(state.monMonth, (v) => { state.monMonth = v; route(); }),
+      h('div', { class: 'total-box' }, h('div', { style: 'font-size:26px;color:#000' }, `这个月 ${list.length} 张单，总共`), `RM ${formatRM(total)}`),
+      list.length ? list.map((r) => h('button', { type: 'button', class: 'rec', onclick: () => go('#/receipt/' + r.id) },
+        h('div', { class: 'rec-top' }, h('span', null, `${formatDateCN(r.date)}　单号 ${r.no || '—'}`), h('span', { class: 'money' }, `RM ${formatRM(r.totalCents)}`)))) : h('p', { class: 'big-text' }, '这个月没有单。'),
+      list.length ? btn('复制成文字（可以贴到聊天里）', () => copyText(text), 'primary big') : null));
+}
+
+// ═════════ 设定 ═════════
+async function pageSettings(show) {
+  await refreshSettings();
+  const s = state.settings;
+  const [counts, backups, photos, conflicts, lastSyncAt, photoFailSince] = await Promise.all([
+    db.countLocal(), db.listBackups(), db.countPhotos(), db.listConflicts(), db.getMeta('lastSyncAt'), db.getMeta('photoFailSince')]);
+  const ro = readOnly();
+
+  const changeCode = async () => {
+    const ok1 = await confirmDialog({ title: '要换家庭码吗？', text: '家庭码是找回资料的钥匙。换了之后，要用新的码才能找回资料。', ok: '要换', danger: true });
+    if (!ok1) return;
+    const ok2 = await confirmDialog({ title: '真的要换吗？', text: '旧的家庭码以后就不用了。', ok: '真的要换', danger: true });
+    if (!ok2) return;
+    const how = await chooseDialog({ title: '新的家庭码', options: [{ label: '生成一个新的', value: 'new' }, { label: '输入已有的', value: 'enter' }] });
+    if (!how) return;
+    const oldCode = s.familyCode;
+    // 换家庭码 = 把这台手机的资料搬到新的家庭码底下（下次同步全部重新上传）
+    // 不做「撤销」：资料已经标成要搬过去，两次确认就是保护
+    const back = () => route();
+    if (how === 'new') {
+      showNewCode(sync.generateFamilyCode(), async (code) => {
+        await db.saveSettings({ familyCode: code, familyNew: 1 });
+        await db.resetSyncState();
+        await refreshSettings();
+        sync.kick();
+        toast('已换家庭码');
+        go('#/settings');
+      }, back);
+    } else {
+      showEnterCode(async (code) => {
+        if (code === oldCode) return back();
+        await db.resetSyncState();
+        restoreWith(code, back); // 拿回那个家庭码的资料；这台手机的资料下次同步会搬过去
+      }, back);
+    }
+  };
+
+  const toggleRO = async () => {
+    if (!s.readOnly) {
+      const ok = await confirmDialog({ title: '开启只读模式？', text: '开启后只能看记录和月结，不能开单和修改。关闭时要输入家庭码。', ok: '开启' });
+      if (!ok) return;
+      await db.saveSettings({ readOnly: 1 });
+    } else {
+      const v = await textPrompt({ title: '请输入家庭码', hint: '输入对了才能关闭只读模式' });
+      if (v == null) return;
+      if (sync.normalizeFamilyCode(v) !== s.familyCode) return alertDialog('家庭码不对');
+      await db.saveSettings({ readOnly: 0 });
+    }
+    await refreshSettings();
+    toast(state.settings.readOnly ? '只读模式已开启' : '只读模式已关闭');
+    route();
+  };
+
+  const togglePin = async () => {
+    if (s.pinHash) {
+      const pin = await pinPrompt('请输入现在的密码');
+      if (pin == null) return;
+      if ((await hashPin(pin, s.pinSalt)) !== s.pinHash) return alertDialog('密码不对');
+      await db.saveSettings({ pinHash: null, pinSalt: null });
+      toast('应用锁已关闭');
+    } else {
+      const p1 = await pinPrompt('设一个 4 位数字密码');
+      if (p1 == null) return;
+      const p2 = await pinPrompt('再输入一次');
+      if (p2 == null) return;
+      if (p1 !== p2) return alertDialog('两次不一样，请重新设');
+      const salt = randomSalt();
+      await db.saveSettings({ pinHash: await hashPin(p1, salt), pinSalt: salt });
+      await alertDialog('应用锁已开启。下次打开要输入密码。忘记密码可以用家庭码打开。');
+    }
+    route();
+  };
+
+  const thisMonth = monthOf(todayStr());
+  const lastExport = s.lastPhotoExport?.[thisMonth];
+  show(
+    topBar('设定', () => go('#/home')),
+    section('家庭码',
+      h('div', { class: 'code-box' }, sync.formatFamilyCode(s.familyCode)),
+      btn('复制家庭码', () => copyText(s.familyCode), 'plain'),
+      ro ? null : btn('更换家庭码', changeCode, 'danger-outline')),
+    section('只读模式',
+      h('p', null, s.readOnly ? '现在：开着（只能看，不能改）' : '现在：关着'),
+      btn(s.readOnly ? '关闭只读模式' : '开启只读模式', toggleRO, 'plain')),
+    ro ? null : section('应用锁',
+      h('p', null, s.pinHash ? '现在：开着' : '现在：关着'),
+      btn(s.pinHash ? '关闭应用锁' : '开启应用锁', togglePin, 'plain')),
+    conflicts.length && !ro ? btn(`⚠️ 有 ${conflicts.length} 笔资料需要检查`, () => go('#/conflicts'), 'queue-btn') : null,
+    section('云端',
+      h('p', null, `上次同步：${lastSyncAt ? formatDateTime(lastSyncAt) : '还没有'}`),
+      h('p', null, `照片：本机 ${photos.local} 张 ／ 云端已存 ${photos.cloud} 张`),
+      photoFailSince ? h('div', { class: 'hint' }, '照片暂时传不上云端，会自动再试') : null,
+      btn('现在同步', async () => {
+        const r = await sync.syncNow();
+        toast(r === 'ok' ? '同步好了' : r === 'disabled' ? '云端还没设定好' : '现在连不上，等一下会自动再试', r === 'ok' ? 'ok' : 'error');
+        route();
+      }, 'plain')),
+    section('资料',
+      h('p', null, `本机单据：${counts.receipts} 张`),
+      h('p', null, `本机照片：${counts.photos} 张`),
+      h('p', null, `${formatMonthCN(thisMonth)}照片上次导出：${lastExport ? formatDateTime(lastExport) : '还没有'}`),
+      h('p', null, `上次自动备份：${s.lastBackupAt ? formatDateTime(s.lastBackupAt) : '还没有'}`)),
+    section('自动备份（每 7 天一份，留最近 4 份）',
+      backups.length ? backups.map((b) => h('div', { class: 'mgr-row' },
+        h('div', { class: 'grow' }, `${formatDateTime(b.createdAt)}（${b.receipts} 张单）`),
+        btn('导出', () => shareOrDownload(new Blob([b.json], { type: 'application/json' }), `算鱼账自动备份-${todayStr(new Date(b.createdAt))}.json`), 'small-btn')))
+        : h('p', null, '还没有自动备份')),
+    h('p', { class: 'version' }, '算鱼账　第三版'));
+}
+
+// ═════════ 同步冲突 ═════════
+// 两台手机改了同一笔：先传上去的已经在用，另一份存在这里，让人看过再决定。没选的那份不删
+async function pageConflicts(show) {
+  const list = await db.listConflicts();
+  const describe = (store, row) => {
+    if (!row) return h('p', null, '（已经没有了）');
+    if (store === 'receipts') return receiptView(row);
+    return h('p', { class: 'big-text' }, `${row.name ?? ''}${row.deleted ? '（已删除）' : ''}${row.active === 0 ? '（已停用）' : ''}`);
+  };
+  const resolve = async (c, useLocal) => {
+    await db.tx([...db.SYNC_STORES, 'conflicts'], 'readwrite', async (t) => {
+      if (useLocal) {
+        const cur = await db.get(t, c.store, c.rowId);
+        const row = { ...c.local, serverSeq: cur?.serverSeq ?? null, serverUpdatedAt: cur?.serverUpdatedAt ?? null, localRevision: cur?.localRevision ?? 0 };
+        if (c.store === 'photos') { row.data = cur?.data ?? null; row.cloudFileId = cur?.cloudFileId ?? null; }
+        await db.putRow(t, c.store, row); // 当成新的修改，下次同步盖过去
+      }
+      await db.putRaw(t, 'conflicts', { ...c, resolved: 1, usedLocal: useLocal ? 1 : 0, resolvedAt: Date.now() });
+    });
+    if (useLocal) { await receipts.rebuildAllDerived(); sync.kick(); }
+    toast('好了');
+    route();
+  };
+  const cards = [];
+  for (const c of list) {
+    const cur = await db.dbGet(c.store, c.rowId);
+    cards.push(h('section', { class: 'card stack' },
+      h('h2', { class: 'sec' }, { receipts: '单据', boats: '渔船', items: '鱼名', photos: '照片' }[c.store] || ''),
+      h('div', { class: 'hint' }, '上面这份：现在在用的'), describe(c.store, cur),
+      h('div', { class: 'hint' }, '下面这份：被盖掉的（另一台手机或改之前的）'), describe(c.store, c.local),
+      h('div', { class: 'row2' }, btn('用上面这份', () => resolve(c, false), 'primary'), btn('用下面这份', () => resolve(c, true), 'plain'))));
+  }
+  show(
+    topBar('需要检查的资料', () => go('#/settings')),
+    h('p', { class: 'step' }, '两台手机改了同一笔资料。请看一下，选要留哪一份。'),
+    cards.length ? h('div', { class: 'stack' }, cards) : h('p', { class: 'big-text' }, '都检查好了。'));
+}
+
+boot();

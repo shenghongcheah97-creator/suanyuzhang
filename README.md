@@ -1,0 +1,354 @@
+# 算鱼账
+
+> 【Claude（Anthropic）制作】给妈妈用的鱼货算账 App。纸单照样写，App 只负责算和存。
+
+- 开单自动算钱（金额用整数「分」计算，不会有小数误差）
+- 单价自动记住：同一艘船、同一条鱼，上次填过的价钱下次自动带出
+- 拍照识别：拍下手写单，自动认出鱼名、数量（Google Gemini）
+- 一次拍很多张单，再一张张核对
+- 看记录、月结（可复制成文字发到聊天里）
+- 云端同步：换手机用「家庭码」拿回全部资料；照片存在你的 Google Drive
+- 没网也能用；同步失败绝不影响开单
+
+---
+
+## 目录
+
+1. [需要准备什么](#1-需要准备什么)
+2. [部署到 GitHub Pages（App 本身）](#2-部署到-github-pagesapp-本身)
+3. [在手机加到主屏幕](#3-在手机加到主屏幕)
+4. [Gemini key（拍照识别）](#4-gemini-key拍照识别)
+5. [Cloudflare：Worker + D1（同步和识别）](#5-cloudflareworker--d1同步和识别)
+6. [Google Apps Script（照片存进 Google Drive）](#6-google-apps-script照片存进-google-drive)
+7. [安全说明](#7-安全说明)
+8. [日常维护：备份、换手机](#8-日常维护备份换手机)
+9. [在电脑上测试](#9-在电脑上测试)
+10. [免费额度一览](#10-免费额度一览)
+
+所有指令都在项目文件夹里运行。先进入项目文件夹：
+
+```
+cd "C:\Users\PC USER\OneDrive\Desktop\算鱼账"
+```
+
+> Windows 的 PowerShell 不能直接跑 `npx`，下面一律写成 `npx.cmd`。
+
+---
+
+## 1. 需要准备什么
+
+| 帐号 | 用来做什么 | 要不要绑卡 |
+|---|---|---|
+| GitHub | 放 App 的网页 | 不用 |
+| Cloudflare | 同步资料库（D1）+ 中转识别和照片（Worker） | 不用 |
+| Google（你 Google One 那个） | Gemini 识别 + 照片存 Drive | 不用 |
+
+电脑上要有 Node.js（已经装好了）。
+
+---
+
+## 2. 部署到 GitHub Pages（App 本身）
+
+### 第一次
+
+1. 登录 GitHub → 右上角「＋」→「New repository」
+2. Repository name 填 `suanyuzhang`，选 **Public**（GitHub Pages 免费版要公开）→「Create repository」
+3. 在新仓库页面点「uploading an existing file」
+4. 打开桌面「算鱼账」文件夹，**只拖这些文件**进去：
+
+   ```
+   index.html  style.css  app.js  ui.js  receipts.js  calc.js  db.js  boats.js
+   prices.js  zip.js  ocr.js  sync.js  sw.js  manifest.json  icons 文件夹
+   ```
+
+   ⚠️ **绝对不要上传**：`.dev.vars`（里面有你的 Gemini key）、`测试照片` 文件夹、`.wrangler` 文件夹。
+   `worker.js`、`schema.sql`、`photo-bridge.gs`、`wrangler.toml`、`test*.html`、`README.md` 上传也没关系（里面没有机密），不上传也行。
+
+5. 点「Commit changes」
+6. 仓库上方「Settings」→ 左边「Pages」→ Source 选「Deploy from a branch」→ Branch 选 `main`、`/ (root)` →「Save」
+7. 等一两分钟，网址是：**https://shenghongcheah97-creator.github.io/suanyuzhang/**
+
+### 以后更新
+
+1. 改好的文件照样拖进仓库（同名会覆盖）
+2. **每次更新都要把 `sw.js` 第一行附近的 `VERSION` 加 1**，不然手机会一直用旧版
+3. 手机上把 App 完全关掉再打开，就是新版
+
+---
+
+## 3. 在手机加到主屏幕
+
+**一定要先装到主屏幕，再开始记账。** 特别是 iPhone：Safari 里的资料和主屏幕 App 的资料是分开的。
+
+### Android（Chrome）
+
+1. 用 Chrome 打开 https://shenghongcheah97-creator.github.io/suanyuzhang/
+2. 右上角「⋮」→「添加到主屏幕」（或「安装应用」）→「安装」
+3. 回到桌面，点「算鱼账」图标打开
+
+### iPhone（一定要用 Safari）
+
+1. 用 **Safari** 打开上面的网址
+2. 点下面的「分享」按钮（方框加向上箭头）
+3. 往下找「添加到主屏幕」→ 右上角「添加」
+4. 回到桌面，点「算鱼账」图标打开（App 第一次打开也会教这一步）
+
+> 第一次打开需要联网，之后没网也能用。
+
+---
+
+## 4. Gemini key（拍照识别）
+
+1. 打开 https://aistudio.google.com ，用你的 Google 帐号登录
+2. 左边「Get API key」→「Create API key」→ 选「Create API key in new project」
+3. 复制那串 key（`AIza` 开头）
+
+⚠️ **这个项目不要绑定付款方式（billing）**。没绑卡的话，就算 key 被别人用，最坏也只是当天额度用完，不会扣钱。
+⚠️ key 只能放在两个地方：电脑上的 `.dev.vars` 文件，和 Cloudflare 的 secret（下一节）。不要贴进任何代码、聊天、GitHub。
+
+**模型名称**：Google 常常停用旧模型（2026 年 11 月测过：`gemini-2.5-flash` 已经不能用）。`wrangler.toml` 里的 `GEMINI_MODEL` 写了好几个，前一个太忙会自动换下一个。哪天全部都不能用了，到 AI Studio 看现在有哪些 flash 模型，改 `GEMINI_MODEL` 后重新部署就行，不用改代码。
+
+**免费额度用完会怎样**：识别会失败，App 显示「识别不到，请手动输入」，照片照样存着，手动开单完全不受影响。第二天额度会恢复。App 自己另外限制每个家庭码每天最多 200 次。
+
+---
+
+## 5. Cloudflare：Worker + D1（同步和识别）
+
+### 5.1 开帐号、登录
+
+1. 到 https://dash.cloudflare.com/sign-up 注册（免费，不用绑卡）
+2. 在电脑运行，浏览器会跳出来叫你授权：
+
+```
+npx.cmd wrangler login
+```
+
+### 5.2 建 D1 资料库
+
+```
+npx.cmd wrangler d1 create suanyuzhang
+```
+
+它会显示一段设定，其中有一行 `database_id = "xxxxxxxx-xxxx-..."`。
+打开 `wrangler.toml`，把 `database_id = "把这里换成你的-database-id"` 换成那串 id，存档。
+
+建表：
+
+```
+npx.cmd wrangler d1 execute suanyuzhang --remote --file=schema.sql
+```
+
+### 5.3 设定机密（三个）
+
+每条指令运行后，它会叫你贴上内容，贴好按 Enter：
+
+```
+npx.cmd wrangler secret put GEMINI_API_KEY
+```
+贴上第 4 节的 Gemini key。
+
+```
+npx.cmd wrangler secret put BRIDGE_SECRET
+```
+自己编一串 **32 个字以上**的乱码（英文字母加数字），**抄下来**，第 6 节要用同一串。
+
+```
+npx.cmd wrangler secret put BRIDGE_URL
+```
+贴上第 6 节得到的 Apps Script 网址（可以先做第 6 节再回来）。
+
+### 5.4 部署
+
+```
+npx.cmd wrangler deploy
+```
+
+最后会显示网址，例如 `https://suanyuzhang.xxxx.workers.dev`。
+
+### 5.5 把 Worker 网址填进 App
+
+1. 打开 `sync.js`，找到这行：
+   ```js
+   const PROD_WORKER_URL = 'https://suanyuzhang.YOUR-SUBDOMAIN.workers.dev';
+   ```
+   换成上一步的网址
+2. `sw.js` 的 `VERSION` 加 1
+3. 把 `sync.js`、`sw.js` 重新上传到 GitHub（第 2 节「以后更新」）
+
+`wrangler.toml` 里的 `ALLOWED_ORIGINS` 已经填好 `https://shenghongcheah97-creator.github.io`，只有这个网址能用你的 Worker。
+
+---
+
+## 6. Google Apps Script（照片存进 Google Drive）
+
+照片会存在：**我的云端硬盘 / 算鱼账照片 / 2026-11 / 2026-11-24_渔船A_单号12_….jpg**，你随时可以在 Google Drive 打开看、下载。
+
+1. 打开 https://script.google.com →「新项目」
+2. 把编辑器里原有的内容全部删掉，打开项目里的 `photo-bridge.gs`，全部复制贴进去 → 按 💾 存档
+3. 左边齿轮「项目设置」→ 最下面「脚本属性」→「添加脚本属性」
+   - 属性：`BRIDGE_SECRET`
+   - 值：第 5.3 节自己编的那串乱码（要一模一样）
+   - 「保存脚本属性」
+4. 右上「部署」→「新部署」→ 左边齿轮选「网页应用」
+   - 说明：随便填，例如「算鱼账照片」
+   - 执行身份：**我**
+   - 谁可以访问：**任何人**（放心：没有那串密钥的请求一律被拒绝）
+   - 按「部署」→「授权访问」→ 选你的 Google 帐号 → 出现「Google 尚未验证此应用」时点「高级」→「前往…（不安全）」→「允许」（这是你自己写的脚本，只会动「算鱼账照片」这个文件夹）
+5. 复制「网页应用」的网址（`https://script.google.com/macros/s/…/exec`）
+6. 回到第 5.3 节设 `BRIDGE_URL`，再 `npx.cmd wrangler deploy` 一次
+
+> 以后改了 `photo-bridge.gs`，要「部署」→「管理部署」→ 编辑 → 版本选「新版本」，网址不变。
+
+照片传不上（例如你改了 Google 密码导致授权失效）时：照片会留在手机里自动重试，**资料同步完全不受影响**。设定页会显示「照片暂时传不上云端」。重新做一次第 4 步授权就好。
+
+---
+
+## 7. 安全说明
+
+### 家庭码是什么
+
+- 家庭码就是钥匙：手机凭它找到云端上你家的资料。**没有帐号、没有密码，只有它。**
+- 云端只存家庭码的「哈希值」（一种单向的指纹），就算资料库外泄，别人也算不回你的家庭码。
+- 家庭码只会放在加密连线的请求内容里，不会出现在网址或任何日志里。
+
+### 家庭码丢了会怎样
+
+- **手机还在**：完全没影响，资料都在手机里；到「设定」就能看到、复制家庭码。
+- **手机也丢了 / 坏了，又没抄下家庭码**：云端的资料**就找不回来了**（没有人能帮你查，因为云端只有哈希值）。
+- 所以：**把家庭码抄在纸上，跟重要文件放一起**；也可以截图存在你自己的手机。
+
+### 家庭码被别人知道会怎样
+
+别人能用它看到、改你家的账。处理方法：到「设定」→「更换家庭码」→「生成一个新的」。手机上的资料会全部搬到新的家庭码下，旧的码就没用了。
+
+### 防外人
+
+- 只有你的 GitHub Pages 网址能用 Worker
+- 同一个 IP 每分钟最多 60 次；家庭码连续错 5 次，那个 IP 封锁 15 分钟
+- 每个家庭码每天最多拍照识别 200 次
+- Worker 不记日志
+
+### 防手滑
+
+- 删除都有「确认 + 5 秒撤销」；删掉的单在「看记录 → 回收站」，30 天内一键还原（超过 30 天只是不显示，资料和照片都不会真的删掉）
+- 只读模式（设定页）：开着就只能看记录和月结；关闭要输入家庭码。适合放在你自己的手机上，避免误触。
+- 两台手机改了同一笔资料：先同步上去的那份在用，另一份存起来，设定页会出现「有 N 笔资料需要检查」，让人选要哪一份
+
+### 用 D1 Time Travel 把云端资料库倒回过去
+
+万一云端资料出了大问题（例如误操作把很多资料改坏了），可以把整个 D1 资料库倒回某个时间点。
+
+⚠️ **能倒回多久要看你的 Cloudflare 套餐**，部署后请到 Cloudflare 后台 → D1 → suanyuzhang 看清楚。写这份说明时（2026 年 11 月）免费版大约是 **7 天**、付费版 30 天，但 Cloudflare 可能会改。**所以不要把 Time Travel 当成唯一备份**（见第 8 节）。
+
+```
+npx.cmd wrangler d1 time-travel info suanyuzhang
+```
+查看现在的状态和可以倒回的范围。
+
+```
+npx.cmd wrangler d1 time-travel restore suanyuzhang --timestamp=2026-11-27T10:00:00+08:00
+```
+倒回到马来西亚时间 2026-11-27 早上 10 点（改成你要的时间）。它会先显示一个 bookmark，**请抄下来**，倒错了可以用它倒回来：
+
+```
+npx.cmd wrangler d1 time-travel restore suanyuzhang --bookmark=刚才抄下来的那串
+```
+
+倒回之后，手机上比那个时间新的资料会在下次同步时重新传上去（手机才是主资料）。
+
+---
+
+## 8. 日常维护：备份、换手机
+
+### 资料一共存了几份
+
+| 哪里 | 有什么 | 防什么 |
+|---|---|---|
+| 手机本身 | 全部资料 + 照片（主资料） | — |
+| 手机里的自动备份 | 每 7 天一份资料（不含照片），留 4 份 | 误操作 |
+| 你手动导出的文件 | 资料备份（小文件）、每月照片 ZIP | 手机坏了又没上云 |
+| Cloudflare D1 | 全部资料 | 换手机、手机丢 |
+| 你的 Google Drive | 全部照片 | 换手机、手机丢 |
+
+### 建议每个月做一次
+
+1. 「看记录」→ 底部「导出资料备份」→ 存到 Google Drive 或发给自己
+2. 同一页把月份切到上个月 →「导出 X 月的照片」（一个月一个 ZIP，电脑解压就能看照片）
+
+导入：「看记录」→「导入备份」，选那个文件。只会补回比较新的资料，不会删掉现在的。
+
+### 换手机
+
+1. 新手机照第 3 节装好 App
+2. 打开后选「**我有家庭码**」→ 贴上家庭码
+3. App 会自动拿回全部资料，再一张张拿回照片（会显示「照片恢复中 30 / 120」，照片多要等几分钟，请不要关掉）
+4. 拿回来后，价格历史和常用鱼名排序会自动重新算好
+
+没网的时候也可以先「先进去用」，有网会自动继续拿。
+
+---
+
+## 9. 在电脑上测试
+
+开两个终端，**都先 `cd` 到项目文件夹**。
+
+终端 1（App）：
+```
+python -m http.server 8000 --bind 127.0.0.1
+```
+
+终端 2（Worker，本机版 D1）。第一次要先建本机的表：
+```
+npx.cmd wrangler d1 execute suanyuzhang --local --file=schema.sql
+```
+```
+npx.cmd wrangler dev
+```
+
+`.dev.vars` 里要有（这个文件不会上传）：
+```
+GEMINI_API_KEY=你的key
+BRIDGE_URL=Apps Script 网址（不测照片可以不填）
+BRIDGE_SECRET=那串乱码（不测照片可以不填）
+```
+
+浏览器打开（一定要写 `localhost`，不能写 `127.0.0.1`）：
+
+- `http://localhost:8000/` —— App（在 localhost 会自动连本机 Worker）
+- `http://localhost:8000/test.html` —— 自动测试（计算、价格、识别校验…），应显示「全部通过」
+- `http://localhost:8000/test-sync.html` —— 同步测试（模拟两台手机，要 Worker 开着）
+
+---
+
+## 10. 免费额度一览
+
+（2026 年 11 月的数字，各家可能会改）
+
+| 服务 | 免费额度 | 我们大概用多少 | 用完会怎样 |
+|---|---|---|---|
+| Cloudflare Workers | 每天 10 万次请求 | 每天几百次 | 当天同步和识别暂停，手机照常开单，隔天自动补上 |
+| Cloudflare D1 | 5GB 储存；每天 500 万次读、10 万次写 | 一年约 5～10MB | 同上 |
+| Gemini | 每个模型每天有上限（看 AI Studio） | 每天十几张单 | 识别失败 → 手动输入，照片照存 |
+| Google Drive | 你的 Google One 5TB | 一年约 0.5～1.6GB | — |
+| Apps Script | 每天很多次（个人用不会到） | 每天十几张照片 | 照片留在手机，之后再传 |
+| GitHub Pages | 免费 | — | — |
+
+---
+
+## 文件说明
+
+| 文件 | 做什么 |
+|---|---|
+| `index.html` `style.css` | 网页和样式（老人友好：大字、大按钮） |
+| `app.js` | 所有页面 |
+| `ui.js` | 共用的按钮、对话框、大数字键盘、撤销条 |
+| `calc.js` | 金额计算（整数分）、日期 |
+| `db.js` | 手机里的资料库（IndexedDB）、备份 |
+| `boats.js` `prices.js` `receipts.js` | 渔船鱼名、价格历史、开单保存 |
+| `ocr.js` | 拍照压缩、识别、一次拍很多张 |
+| `sync.js` | 家庭码、云端同步 |
+| `zip.js` | 照片 ZIP 打包 |
+| `sw.js` `manifest.json` `icons/` | 离线和加到主屏幕 |
+| `worker.js` `wrangler.toml` `schema.sql` | Cloudflare Worker 和 D1 |
+| `photo-bridge.gs` | Google Apps Script（照片进 Drive） |
+| `test.html` `test-sync.html` | 自动测试 |

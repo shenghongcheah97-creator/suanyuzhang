@@ -1,0 +1,109 @@
+// 【Claude（Anthropic）制作 · 算鱼账 第一阶段】
+// calc.js —— 金额计算和日期工具（纯函数，不碰数据库，不碰界面）
+// 规则：单价存「分」（RM 3.50 → 350），数量存「千分之一公斤」（2.4 → 2400）
+// 全程整数运算，解析时按字符串拆整数和小数部分，绝不用浮点乘法
+
+// 各种数字的规则：dp = 最多几位小数，scale = 存储时放大几位，max = 上限（已放大）
+const RULES = {
+  qty:   { dp: 1, scale: 3, max: 999000 },    // 数量：最多 1 位小数，上限 999 公斤
+  price: { dp: 2, scale: 2, max: 99999 },     // 单价：最多 2 位小数，上限 RM 999.99
+  int:   { dp: 0, scale: 0, max: 999999999 }, // 单号：纯数字
+};
+
+// 把 "整数.小数" 字符串换算成放大后的整数；格式不对返回 null
+function scaled(str, rule) {
+  const m = /^(\d{1,9})(?:\.(\d*))?$/.exec(str);
+  if (!m) return null;
+  const frac = m[2] ?? '';
+  if (frac.length > rule.dp) return null;
+  const intPart = Number(m[1]) * 10 ** rule.scale;
+  const fracPart = rule.scale ? Number((frac + '000').slice(0, rule.scale)) : 0;
+  return intPart + fracPart;
+}
+
+function parseBy(str, rule) {
+  const v = scaled(String(str ?? '').trim(), rule);
+  if (v === null || v <= 0 || v > rule.max) return null;
+  return v;
+}
+
+// 数量字符串 → 千分之一公斤；不合法（含 0、空、超上限、超过 1 位小数）返回 null
+export const parseQty = (str) => parseBy(str, RULES.qty);
+// 单价字符串 → 分；不合法返回 null
+export const parseMoney = (str) => parseBy(str, RULES.price);
+// 单号字符串 → 整数
+export const parseInt10 = (str) => parseBy(str, RULES.int);
+
+// 大数字键盘按了一个键：返回新的输入字符串（不合法的按键直接忽略）
+// key: '0'~'9'、'.'、'back'（退一格）、'clear'（清空）
+export function typeKey(cur, key, kind) {
+  const rule = RULES[kind];
+  let next;
+  if (key === 'back') next = cur.slice(0, -1);
+  else if (key === 'clear') next = '';
+  else if (key === '.') {
+    if (rule.dp === 0 || cur.includes('.')) return cur;
+    next = cur === '' ? '0.' : cur + '.';
+  } else if (/^\d$/.test(key)) {
+    next = cur === '0' ? key : cur + key;
+  } else return cur;
+  if (next === '') return next;
+  const v = scaled(next, rule);
+  return v !== null && v <= rule.max ? next : cur;
+}
+
+// 行金额（分）= 四舍五入(数量千分之一 × 单价分 / 1000)；最大乘积约 1e11，远小于 2^53，安全
+export const lineAmount = (qtyMilli, priceCents) => Math.round((qtyMilli * priceCents) / 1000);
+
+// 总额 = 每行已经四舍五入的金额直接相加（不是先加再舍入）
+export const sumTotal = (lines) => lines.reduce((s, l) => s + l.amountCents, 0);
+
+// 分 → "55.81"
+export function formatRM(cents) {
+  const c = Math.round(cents);
+  const a = Math.abs(c);
+  return (c < 0 ? '-' : '') + Math.floor(a / 100) + '.' + String(a % 100).padStart(2, '0');
+}
+
+// 千分之一公斤 → "2.4" / "14"
+export function formatQty(milli) {
+  const i = Math.floor(milli / 1000);
+  const f = milli % 1000;
+  return f ? i + '.' + String(f).padStart(3, '0').replace(/0+$/, '') : String(i);
+}
+
+// 新价和参考价相差超过 50%
+export const priceJump = (newCents, refCents) => refCents > 0 && Math.abs(newCents - refCents) * 2 > refCents;
+
+// ───────── 日期（一律用手机当地时间，格式 YYYY-MM-DD）─────────
+const pad = (n) => String(n).padStart(2, '0');
+export const todayStr = (d = new Date()) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+export const isDateStr = (s) => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
+export function addDays(s, n) {
+  const [y, m, d] = s.split('-').map(Number);
+  return todayStr(new Date(y, m - 1, d + n));
+}
+export const monthOf = (s) => s.slice(0, 7);
+export function addMonths(ym, n) {
+  const [y, m] = ym.split('-').map(Number);
+  const dt = new Date(y, m - 1 + n, 1);
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}`;
+}
+export function weekdayCN(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  return '星期' + '日一二三四五六'[new Date(y, m - 1, d).getDay()];
+}
+// "11月24日"；不是今年会加上年份
+export function formatDateCN(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  return (y !== new Date().getFullYear() ? `${y}年` : '') + `${m}月${d}日`;
+}
+export function formatMonthCN(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return `${y}年${m}月`;
+}
+// 毫秒时间 → "11月24日 14:05"
+export function formatDateTime(ms) {
+  const d = new Date(ms);
+  return `${formatDateCN(todayStr(d))} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}

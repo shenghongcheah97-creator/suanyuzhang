@@ -1,0 +1,45 @@
+// 【Claude（Anthropic）制作 · 算鱼账 第一阶段】
+// sw.js —— 离线：第一次联网打开时把全部文件存进手机，之后没网也能用
+// 每次部署新版本，请把 VERSION 加 1，手机下次打开就会换新文件
+
+const VERSION = 4;
+const CACHE = 'suanyuzhang-v' + VERSION;
+const FILES = [
+  './', 'index.html', 'style.css', 'app.js', 'ui.js', 'receipts.js', 'calc.js', 'db.js', 'boats.js',
+  'prices.js', 'zip.js', 'ocr.js', 'sync.js', 'manifest.json',
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/apple-touch-icon.png',
+];
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(caches.keys()
+    .then((keys) => Promise.all(keys.filter((k) => k.startsWith('suanyuzhang-') && k !== CACHE).map((k) => caches.delete(k))))
+    .then(() => self.clients.claim()));
+});
+
+// 本机开发（localhost）先用网络，方便改代码马上看到；正式网址先用缓存，没网也秒开
+const DEV = ['localhost', '127.0.0.1'].includes(self.location.hostname);
+
+self.addEventListener('fetch', (e) => {
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return; // 云端 Worker 的请求不缓存
+  const fromCache = () => caches.match(req, { ignoreSearch: true })
+    .then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : undefined));
+  if (DEV) {
+    // no-cache：每次都问服务器有没有新版，改完代码刷新就看到
+    e.respondWith((req.mode === 'navigate' ? fetch(req) : fetch(req.url, { cache: 'no-cache' })).then((res) => {
+      if (res.ok && FILES.some((f) => url.pathname.endsWith(f.replace('./', '/')))) {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(req, copy));
+      }
+      return res;
+    }).catch(() => fromCache().then((r) => r || Response.error())));
+    return;
+  }
+  e.respondWith(fromCache().then((hit) => hit || fetch(req)));
+});

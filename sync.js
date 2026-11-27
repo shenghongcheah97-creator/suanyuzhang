@@ -1,0 +1,285 @@
+// 【Claude（Anthropic）制作 · 算鱼账 第一、三阶段】
+// sync.js —— 家庭码 + 云端同步
+//
+// 原则：本机优先。同步是背景行为，绝不阻塞开单和保存，失败也不弹窗。
+//   上传：本机 syncedAt 为空的资料（离线时就排在这里），带上 baseSeq（手机记得的云端版本）
+//   下载：只拿云端版本号（seq）比上次新的，分页拉完；不看手机时间
+//   冲突：先上传的赢；被挤掉的那份存进本机 conflicts 表，设定页让人选
+//   开单草稿在 meta 里，同步永远碰不到它
+//   价格历史、使用次数不上传，拉回单据后本机重算
+// 时机：打开 App、保存后、App 开着时每 5 分钟、网络恢复、切回 App；不依赖关掉后的背景同步（iPhone 不支持）
+
+import * as db from './db.js';
+import { rebuildAllDerived } from './receipts.js';
+import { todayStr } from './calc.js';
+
+// 易读字符集：去掉 0 O 1 I（输入时一律转大写，所以小写 l 不会出现），共 32 个字
+const CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+// Worker 网址：在电脑上测试（localhost）自动用本机的 wrangler dev；正式网址部署后填进来
+const PROD_WORKER_URL = 'https://suanyuzhang.suanyuzhang-family.workers.dev';
+const LOCAL = typeof location !== 'undefined' && ['localhost', '127.0.0.1'].includes(location.hostname);
+export let WORKER_URL = LOCAL ? 'http://localhost:8787' : PROD_WORKER_URL;
+export const setWorkerUrl = (u) => { WORKER_URL = u; }; // 测试页用
+export const isConfigured = () => !!WORKER_URL && !WORKER_URL.includes('YOUR-');
+
+const PUSH_BATCH = 30;
+const PHOTOS_PER_SYNC = 5;
+const FAIL_BAR_AFTER = 3600000; // 连续失败超过 1 小时才显示黄色提示条
+
+// ───────── 家庭码 ─────────
+export function generateFamilyCode(len = 24) {
+  const bytes = crypto.getRandomValues(new Uint8Array(len));
+  return Array.from(bytes, (b) => CHARSET[b & 31]).join(''); // 32 个字刚好整除 256，没有偏差
+}
+// 用户贴上来的家庭码：去空格、横线，转大写
+export const normalizeFamilyCode = (s) => String(s ?? '').toUpperCase().replace(/[\s\-]/g, '');
+export const isValidFamilyCode = (s) => s.length >= 20 && s.length <= 64 && [...s].every((c) => CHARSET.includes(c));
+// 显示时 4 个字一组
+export const formatFamilyCode = (s) => (s || '').match(/.{1,4}/g)?.join(' ') ?? '';
+
+// ───────── 呼叫 Worker ─────────
+export class SyncError extends Error {
+  constructor(code, message, status) {
+    super(code);
+    this.code = code;
+    this.status = status;
+    if (message) this.userMessage = message; // Worker 给的白话中文（例如识别次数用完）
+  }
+}
+
+// 家庭码只放在 POST body；「我是第一次用」的手机还没登记过，就带 register:true
+export async function post(path, body, timeout = 30000) {
+  const s = await db.getSettings();
+  if (!s?.familyCode) throw new SyncError('no_code');
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeout);
+  try {
+    const res = await fetch(WORKER_URL + path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...body, familyCode: s.familyCode, register: s.familyNew === 1 }),
+      signal: ctrl.signal,
+    });
+    let out = null;
+    try { out = await res.json(); } catch { /* 不是 JSON 就当失败 */ }
+    if (!res.ok || !out) throw new SyncError(out?.error || 'http', out?.message, res.status);
+    if (s.familyNew === 1) await db.saveSettings({ familyNew: 0 }); // 云端已经登记好了
+    return out;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ───────── 状态 ─────────
+const notify = () => typeof window !== 'undefined' && window.dispatchEvent(new CustomEvent('sync-status'));
+
+// 状态点：synced 绿「已同步」/ pending 黄「待同步 N 笔」/ offline 灰「离线」
+export async function getStatus() {
+  const pending = await db.countPending();
+  const failSince = (await db.getMeta('syncFailSince')) || null;
+  const showBar = !!failSince && Date.now() - failSince > FAIL_BAR_AFTER;
+  if (!isConfigured() || !navigator.onLine || failSince) return { state: 'offline', pending, showBar };
+  return { state: pending ? 'pending' : 'synced', pending, showBar };
+}
+
+// ───────── 同步 ─────────
+let running = null;
+let retryTimer = 0;
+let retryDelay = 0;
+
+export function syncNow() {
+  if (!isConfigured()) return Promise.resolve('disabled');
+  if (!running) running = doSync().finally(() => { running = null; });
+  return running;
+}
+export const kick = () => { syncNow(); };
+
+async function doSync() {
+  const s = await db.getSettings();
+  if (!s?.familyCode) return 'disabled';
+  clearTimeout(retryTimer);
+  try {
+    await push();
+    await pull();
+    await db.delMeta('syncFailSince');
+    await db.setMeta('lastSyncAt', Date.now());
+    retryDelay = 0;
+  } catch (e) {
+    if (!(await db.getMeta('syncFailSince'))) await db.setMeta('syncFailSince', Date.now());
+    retryDelay = Math.min(Math.max(30000, retryDelay * 2), 600000); // 30 秒、1 分、2 分…最多 10 分钟
+    retryTimer = setTimeout(syncNow, retryDelay);
+    notify();
+    return e;
+  }
+  // 照片另外处理：失败只等下次再试，不影响资料同步
+  try {
+    await uploadPhotos(PHOTOS_PER_SYNC);
+    await downloadPhotos(PHOTOS_PER_SYNC);
+    await db.delMeta('photoFailSince');
+  } catch {
+    if (!(await db.getMeta('photoFailSince'))) await db.setMeta('photoFailSince', Date.now());
+  }
+  notify();
+  return 'ok';
+}
+
+// 上传：一次最多 30 笔
+async function push() {
+  for (const store of db.SYNC_STORES) {
+    const dirty = await db.listDirty(store);
+    for (let i = 0; i < dirty.length; i += PUSH_BATCH) {
+      const chunk = dirty.slice(i, i + PUSH_BATCH);
+      const out = await post('/sync/push', {
+        changes: chunk.map((r) => ({ tbl: store, id: r.id, baseSeq: r.serverSeq ?? null, deleted: r.deleted ? 1 : 0, data: toWire(store, r) })),
+      });
+      const lost = [];
+      for (const res of out.results || []) {
+        const local = chunk.find((r) => r.id === res.id);
+        if (!local) continue;
+        if (res.ok) await db.markSynced(store, res.id, local.localRevision, res.seq, res.serverUpdatedAt);
+        else if (res.server) lost.push(res.server);
+      }
+      if (lost.length && await applyRows(lost)) await rebuildAllDerived();
+    }
+  }
+}
+
+// 只上传人写的资料；本机专用的栏位和照片图档不上传
+const LOCAL_FIELDS = ['syncedAt', 'localRevision', 'serverSeq', 'serverUpdatedAt', 'deleted', 'data', 'cloudFileId'];
+function toWire(store, r) {
+  const out = {};
+  for (const [k, v] of Object.entries(r)) if (!LOCAL_FIELDS.includes(k) || (k === 'data' && store !== 'photos')) out[k] = v;
+  return out;
+}
+
+// 下载：从上次的游标继续，分页拉到没有为止
+async function pull(onProgress) {
+  let since = (await db.getMeta('syncCursor')) || 0;
+  let derived = false;
+  let got = 0;
+  for (;;) {
+    const out = await post('/sync/pull', { since });
+    if (out.rows?.length) {
+      if (await applyRows(out.rows)) derived = true;
+      got += out.rows.length;
+      onProgress?.(got);
+    }
+    since = out.cursor;
+    await db.setMeta('syncCursor', since);
+    if (!out.more) break;
+  }
+  if (derived) await rebuildAllDerived(); // 价格和使用次数从单据重算
+  return got;
+}
+
+// 把云端的资料写进本机。本机有改过还没上传的 → 冲突：云端优先，本机那份另存，不丢
+// 回传 true 表示单据或鱼名有变，要重算价格和使用次数
+async function applyRows(rows) {
+  let derived = false;
+  await db.tx([...db.SYNC_STORES, 'conflicts'], 'readwrite', async (t) => {
+    for (const r of rows) {
+      if (!db.SYNC_STORES.includes(r.tbl) || typeof r.id !== 'string' || !r.data || typeof r.data !== 'object') continue;
+      const local = await db.get(t, r.tbl, r.id);
+      if (local && local.serverSeq === r.seq) continue; // 已经是这个版本（例如自己刚上传的）
+      if (local && local.syncedAt === null) {
+        const { data, ...meta } = local; // 照片图档不放进冲突表
+        await db.putRaw(t, 'conflicts', { id: `${r.tbl}|${r.id}|${Date.now()}`, store: r.tbl, rowId: r.id, local: r.tbl === 'photos' ? meta : local, at: Date.now(), resolved: 0 });
+      }
+      const row = { ...r.data, id: r.id, deleted: r.deleted ? 1 : 0, serverSeq: r.seq, serverUpdatedAt: r.serverUpdatedAt, syncedAt: Date.now(), localRevision: (local?.localRevision || 0) + 1 };
+      if (r.tbl === 'photos') {
+        row.data = local?.data ?? null; // 图档另外下载
+        row.cloudFileId = r.cloudFileId ?? local?.cloudFileId ?? null;
+      }
+      await db.putRaw(t, r.tbl, row);
+      if (r.tbl === 'receipts' || r.tbl === 'items') derived = true;
+    }
+  });
+  return derived;
+}
+
+// ───────── 照片 ↔ Google Drive ─────────
+function abToBase64(buf) {
+  const u8 = new Uint8Array(buf);
+  let s = '';
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function base64ToAb(b64) {
+  const s = atob(b64);
+  const u8 = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) u8[i] = s.charCodeAt(i);
+  return u8.buffer;
+}
+const safe = (s) => String(s ?? '').replace(/[\\/:*?"<>|\s]+/g, '').slice(0, 20);
+
+// 照片资料已经同步上去、图档还没传的，一张张传（同一张不会传两次）
+export async function uploadPhotos(max) {
+  let n = 0;
+  for (const id of await db.photosToUpload(max)) {
+    const p = await db.dbGet('photos', id);
+    const r = p.receiptId ? await db.dbGet('receipts', p.receiptId) : null;
+    const date = r?.date || todayStr(new Date(p.takenAt || Date.now()));
+    const name = r ? `${r.date}_${safe(r.boatName)}_单号${safe(r.no) || '无'}_${p.id}.jpg` : `未存单_${date}_${p.id}.jpg`;
+    const out = await post('/photo/put', { photoId: p.id, folder: date.slice(0, 7), name, image: abToBase64(p.data) }, 60000);
+    await db.tx(['photos'], 'readwrite', async (t) => {
+      const row = await db.get(t, 'photos', id);
+      Object.assign(row, { cloudFileId: out.fileId, serverSeq: out.seq, serverUpdatedAt: out.serverUpdatedAt });
+      await db.putRaw(t, 'photos', row); // 不算本机修改
+    });
+    n++;
+  }
+  return n;
+}
+
+// 本机没有图档、云端有的照片，一张张拿回来（换手机恢复）
+export async function downloadPhotos(max) {
+  let n = 0;
+  for (const id of await db.photosToDownload(max)) {
+    const out = await post('/photo/get', { photoId: id }, 60000);
+    const data = base64ToAb(out.image);
+    await db.tx(['photos'], 'readwrite', async (t) => {
+      const row = await db.get(t, 'photos', id);
+      if (row.data) return;
+      Object.assign(row, { data, bytes: data.byteLength, mime: 'image/jpeg' });
+      await db.putRaw(t, 'photos', row);
+    });
+    n++;
+  }
+  return n;
+}
+
+// ───────── 换手机恢复 ─────────
+// onStep('资料', 已拿笔数) / onStep('照片', 已拿, 总数)
+export async function restore(onStep) {
+  await db.setMeta('syncCursor', 0);
+  onStep?.('资料', 0);
+  await pull((n) => onStep?.('资料', n));
+  const total = (await db.photosToDownload(Infinity)).length;
+  let done = 0;
+  for (;;) {
+    try {
+      const got = await downloadPhotos(5);
+      if (!got) break;
+      done += got;
+      onStep?.('照片', done, total);
+    } catch (e) {
+      if (e.code !== 'rate') throw e;
+      await new Promise((r) => setTimeout(r, 61000)); // 一分钟最多 60 次，等一下再继续
+    }
+  }
+  await db.setMeta('lastSyncAt', Date.now());
+  notify();
+  return { photos: done };
+}
+
+// ───────── 自动同步 ─────────
+let autoStarted = false;
+export function startAutoSync() {
+  if (autoStarted || !isConfigured()) return;
+  autoStarted = true;
+  syncNow();
+  setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, 5 * 60000);
+  window.addEventListener('online', () => syncNow());
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') syncNow(); });
+}
