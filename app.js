@@ -148,21 +148,71 @@ function showIOSGuide() {
     }, 'plain'));
 }
 
-// ═════════ Google 登录 ═════════
-// 打开 App → 用 Google 登录（只要一次，之后一直保持登录）→ 主页
+// ═════════ 登录（Google，或手机号/用户名 + 密码）═════════
+// 打开 App → 登录（只要一次，之后一直保持登录）→ 主页
 async function showLogin() {
   const box = h('div', { class: 'gbtn' });
   const msg = h('div', { class: 'stack' });
   mount(
     h('h1', { class: 'title' }, '算鱼账'),
-    h('p', { class: 'big-text' }, '请用 Google 帐号登录'),
+    h('p', { class: 'big-text' }, '请登录'),
     box, msg,
-    h('p', { class: 'dlg-text', style: 'margin-top:24px' }, '只要登录一次，之后打开就直接进去。换手机时用同一个 Google 帐号登录，资料会自动拿回来。'));
+    btn('用手机号或用户名登录', () => showPasswordLogin('login'), 'big'),
+    h('p', { class: 'dlg-text', style: 'margin-top:24px' }, '只要登录一次，之后打开就直接进去。换手机时用同一个帐号登录，资料会自动拿回来。'));
   try {
-    await sync.renderGoogleButton(box, (credential) => afterGoogle(credential, msg));
+    await sync.renderGoogleButton(box, (credential) => afterLogin('google', { credential }, msg));
   } catch {
-    msg.replaceChildren(h('div', { class: 'hint red' }, '要连上网才能登录，请检查网络'), btn('再试一次', showLogin, 'primary big'));
+    box.replaceChildren(h('div', { class: 'hint red' }, '要连上网才能用 Google 登录'));
   }
+}
+
+// 手机号/用户名 + 密码的输入框（登录、注册、设定、确认身份共用）
+function passwordFields({ name = '', twice = false } = {}) {
+  const nameIn = h('input', { type: 'text', class: 'big-input', placeholder: '手机号或用户名', maxlength: '30', autocomplete: 'username', autocapitalize: 'off' });
+  nameIn.value = name;
+  const pw = () => h('input', { type: 'password', class: 'big-input', maxlength: '64', autocomplete: twice ? 'new-password' : 'current-password' });
+  const pw1 = pw();
+  const pw2 = twice ? pw() : null;
+  pw1.placeholder = twice ? '密码（6 个字以上）' : '密码';
+  if (pw2) pw2.placeholder = '再输入一次密码';
+  const showBtn = btn('显示密码', () => {
+    const show = pw1.type === 'password';
+    for (const el of [pw1, pw2]) if (el) el.type = show ? 'text' : 'password';
+    showBtn.textContent = show ? '隐藏密码' : '显示密码';
+  }, 'plain');
+  return {
+    nodes: [nameIn, pw1, pw2, showBtn],
+    // 回传 { name, password } 或错误文字
+    read() {
+      const n = nameIn.value.trim();
+      if (!n) return '请输入手机号或用户名';
+      if (!pw1.value) return '请输入密码';
+      if (twice && pw1.value.length < 6) return '密码要 6 个字以上';
+      if (twice && pw1.value !== pw2.value) return '两次密码不一样，请再输入一次';
+      return { name: n, password: pw1.value };
+    },
+  };
+}
+
+function showPasswordLogin(mode) {
+  const reg = mode === 'register';
+  const f = passwordFields({ twice: reg });
+  const msg = h('div', { class: 'stack' });
+  const submit = () => {
+    const v = f.read();
+    if (typeof v === 'string') return msg.replaceChildren(h('div', { class: 'hint red' }, v));
+    afterLogin(reg ? 'register' : 'password', v, msg);
+  };
+  mount(
+    h('h1', { class: 'title' }, reg ? '开一个新帐号' : '用手机号或用户名登录'),
+    reg ? h('p', { class: 'dlg-text' }, '建议直接用手机号，比较不会忘。不会发短信。') : null,
+    h('div', { class: 'stack' },
+      ...f.nodes, msg,
+      btn(reg ? '开帐号' : '登录', submit, 'primary big'),
+      reg ? btn('我已经有帐号，去登录', () => showPasswordLogin('login'), 'plain')
+        : btn('我还没有帐号，开一个新的', () => showPasswordLogin('register'), 'plain'),
+      btn('‹ 返回', showLogin, 'plain'),
+      reg ? null : h('p', { class: 'dlg-text' }, '忘记密码：在已经登录的手机，到「设定」→「帐号」改密码。')));
 }
 
 // 读 Google 凭证里的 email（只用来在本机比对，真正的验证在 Worker）
@@ -175,24 +225,34 @@ function credentialEmail(credential) {
   }
 }
 
-async function afterGoogle(credential, msg) {
-  const prevEmail = state.settings?.email || null;
-  if (prevEmail && credentialEmail(credential) !== prevEmail) {
-    // 被登出后换了别的帐号登录：这台手机的资料是原来那个帐号的，不能混进去
-    msg.replaceChildren(h('div', { class: 'hint red' }, `这台手机的资料属于 ${prevEmail}，请用那个帐号登录。`));
-    return;
-  }
+// 登录回来的帐号是不是这台手机原来那本账（没登录过的手机一律算是）
+function sameAccount(out) {
+  const s = state.settings || {};
+  if (s.account) return out.account === s.account;
+  if (s.email) return !!out.email && out.email === s.email; // 旧版只记了 email
+  return true;
+}
+
+async function afterLogin(kind, body, msg) {
   msg.replaceChildren(h('div', { class: 'spinner' }), h('p', { class: 'big-text' }, '正在登录…'));
+  let out;
   try {
-    await sync.login(credential);
+    out = await sync.authenticate(kind, body);
   } catch (e) {
     msg.replaceChildren(h('div', { class: 'hint red' }, e.userMessage || '登录没有成功，请检查网络再试一次'));
     return;
   }
+  if (!sameAccount(out)) {
+    // 被登出后换了别的帐号登录：这台手机的资料是原来那本账的，不能混进去
+    await sync.discardSession(out);
+    const who = state.settings.loginName || state.settings.email || '原来的帐号';
+    msg.replaceChildren(h('div', { class: 'hint red' }, `这台手机的资料属于「${who}」，请用那个帐号登录。`));
+    return;
+  }
+  await sync.useSession(out);
   await refreshSettings();
   await setUpAccount();
 }
-
 // 登录后：以前用家庭码记的账跟着搬进帐号；拿回这个帐号在云端的资料；全新的帐号放示范渔船
 async function setUpAccount() {
   await db.resetSyncState(); // 手机里已有的资料（例如以前用家庭码记的）当成新的，下次同步传进帐号
@@ -214,20 +274,64 @@ async function setUpAccount() {
   go('#/home');
 }
 
-// 用 Google 再登录一次确认是本人（关闭只读模式、忘记应用锁密码时用）
-function confirmWithGoogle(title) {
+// 再登录一次确认是本人（关闭只读模式、忘记应用锁密码时用）：Google 或手机号/用户名都可以
+function confirmIdentity(title) {
   return new Promise((res) => {
     let done = false;
     const box = h('div', { class: 'gbtn' });
+    const msg = h('div', { class: 'stack' });
+    const f = passwordFields({ name: state.settings?.loginName || '' });
     const finish = (v) => { if (done) return; done = true; close(); res(v); };
+    const check = async (kind, body) => {
+      msg.replaceChildren(h('div', { class: 'spinner' }));
+      try {
+        const out = await sync.authenticate(kind, body);
+        await sync.discardSession(out);
+        if (sameAccount(out)) return finish(true);
+        msg.replaceChildren(h('div', { class: 'hint red' }, '这不是这台手机登录的帐号'));
+      } catch (e) {
+        msg.replaceChildren(h('div', { class: 'hint red' }, e.userMessage || '确认没有成功，请检查网络再试一次'));
+      }
+    };
     const close = openLayer([
       h('h2', { class: 'dlg-title' }, title),
-      h('p', { class: 'dlg-text' }, `请用 ${state.settings?.email || '这个帐号'} 登录确认`),
+      h('p', { class: 'dlg-text' }, '请用这台手机登录的帐号再登录一次确认'),
       box,
+      ...f.nodes,
+      btn('用密码确认', () => { const v = f.read(); if (typeof v === 'string') msg.replaceChildren(h('div', { class: 'hint red' }, v)); else check('password', v); }, 'primary'),
+      msg,
       btn('取消', () => finish(false), 'plain'),
     ], { onClose: () => { if (!done) { done = true; res(false); } } });
-    sync.renderGoogleButton(box, (credential) => finish(credentialEmail(credential) === state.settings?.email))
-      .catch(() => { toast('要连上网才能确认', 'error'); finish(false); });
+    sync.renderGoogleButton(box, (credential) => check('google', { credential }))
+      .catch(() => box.replaceChildren());
+  });
+}
+
+// 设定（或改）这本账的手机号/用户名和密码
+async function editLogin() {
+  await new Promise((res) => {
+    const f = passwordFields({ name: state.settings?.loginName || '', twice: true });
+    const msg = h('div', { class: 'stack' });
+    let close;
+    const save = async () => {
+      const v = f.read();
+      if (typeof v === 'string') return msg.replaceChildren(h('div', { class: 'hint red' }, v));
+      msg.replaceChildren(h('div', { class: 'spinner' }));
+      try {
+        const out = await sync.setLogin(v.name, v.password);
+        close();
+        await alertDialog(`好了。以后可以用「${out.loginName}」和这个密码登录。`, { title: '已设定' });
+      } catch (e) {
+        msg.replaceChildren(h('div', { class: 'hint red' }, e.userMessage || '没有成功，请检查网络再试一次'));
+      }
+    };
+    close = openLayer([
+      h('h2', { class: 'dlg-title' }, '手机号或用户名登录'),
+      h('p', { class: 'dlg-text' }, '设好后，别的手机可以用这个手机号或用户名加密码，登录同一本账。建议直接用手机号。'),
+      ...f.nodes, msg,
+      btn('保存', save, 'primary'),
+      btn('取消', () => close(), 'plain'),
+    ], { onClose: res });
   });
 }
 
@@ -259,8 +363,8 @@ function showLock(onOk) {
       paint();
       if (pin.length === 4) setTimeout(check, 150);
     }, { dot: false }),
-    h('div', { style: 'margin-top:24px' }, btn('忘记密码？用 Google 开', async () => {
-      if (!(await confirmWithGoogle('忘记密码'))) return alertDialog('要用这台手机登录的那个 Google 帐号才行');
+    h('div', { style: 'margin-top:24px' }, btn('忘记密码？再登录一次打开', async () => {
+      if (!(await confirmIdentity('忘记密码'))) return alertDialog('要用这台手机登录的那个帐号才行');
       await db.saveSettings({ pinHash: null, pinSalt: null });
       await refreshSettings();
       await alertDialog('已经打开，应用锁也关掉了。要的话可以到「设定」重新开。');
@@ -1084,7 +1188,7 @@ async function pageSettings(show) {
     if (left || photoLeft) {
       return alertDialog(`还有 ${left + photoLeft} 笔资料没传上云端。请连上网，等主页显示「已同步」再登出，不然这些资料会不见。`);
     }
-    const ok = await confirmDialog({ title: '要登出吗？', text: '登出后这台手机上的资料会清掉（云端都还在），下次用同一个 Google 帐号登录会自动拿回来。', ok: '登出', danger: true });
+    const ok = await confirmDialog({ title: '要登出吗？', text: '登出后这台手机上的资料会清掉（云端都还在），下次用同一个帐号登录会自动拿回来。', ok: '登出', danger: true });
     if (!ok) return;
     await sync.logout();
     await db.deleteDB();
@@ -1094,11 +1198,11 @@ async function pageSettings(show) {
 
   const toggleRO = async () => {
     if (!s.readOnly) {
-      const ok = await confirmDialog({ title: '开启只读模式？', text: '开启后只能看记录和月结，不能开单和修改。关闭时要用 Google 再登录一次确认。', ok: '开启' });
+      const ok = await confirmDialog({ title: '开启只读模式？', text: '开启后只能看记录和月结，不能开单和修改。关闭时要再登录一次确认。', ok: '开启' });
       if (!ok) return;
       await db.saveSettings({ readOnly: 1 });
     } else {
-      if (!(await confirmWithGoogle('关闭只读模式'))) return alertDialog('要用这台手机登录的那个 Google 帐号才能关闭');
+      if (!(await confirmIdentity('关闭只读模式'))) return alertDialog('要用这台手机登录的那个帐号才能关闭');
       await db.saveSettings({ readOnly: 0 });
     }
     await refreshSettings();
@@ -1121,17 +1225,22 @@ async function pageSettings(show) {
       if (p1 !== p2) return alertDialog('两次不一样，请重新设');
       const salt = randomSalt();
       await db.saveSettings({ pinHash: await hashPin(p1, salt), pinSalt: salt });
-      await alertDialog('应用锁已开启。下次打开要输入密码。忘记密码可以用 Google 登录打开。');
+      await alertDialog('应用锁已开启。下次打开要输入密码。忘记密码可以再登录一次打开。');
     }
     route();
   };
 
   const thisMonth = monthOf(todayStr());
   const lastExport = s.lastPhotoExport?.[thisMonth];
+  // 手机号/用户名：先显示手机里记得的，有网再问云端（别的手机可能改过）
+  const loginLine = h('p', null, `手机号/用户名：${s.loginName || '还没有设定'}`);
+  sync.accountInfo().then((i) => { loginLine.textContent = `手机号/用户名：${i.loginName || '还没有设定'}`; }).catch(() => {});
   show(
     topBar('设定', () => go('#/home')),
     section('帐号',
-      h('p', null, `已登录：${s.email || ''}`),
+      s.email ? h('p', null, `Google：${s.email}`) : null,
+      loginLine,
+      ro ? null : btn(s.loginName ? '改手机号/用户名或密码' : '设定手机号或用户名登录', async () => { await editLogin(); route(); }, 'plain'),
       ro ? null : btn('登出', doLogout, 'danger-outline')),
     section('只读模式',
       h('p', null, s.readOnly ? '现在：开着（只能看，不能改）' : '现在：关着'),

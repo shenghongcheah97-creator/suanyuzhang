@@ -1,5 +1,5 @@
 // 【Claude（Anthropic）制作 · 算鱼账 第一、三阶段】
-// sync.js —— 家庭码 + 云端同步
+// sync.js —— 登录（Google / 手机号或用户名）+ 云端同步
 //
 // 原则：本机优先。同步是背景行为，绝不阻塞开单和保存，失败也不弹窗。
 //   上传：本机 syncedAt 为空的资料（离线时就排在这里），带上 baseSeq（手机记得的云端版本）
@@ -55,10 +55,40 @@ export async function renderGoogleButton(el, onCredential) {
   google.accounts.id.renderButton(el, { type: 'standard', theme: 'filled_blue', size: 'large', text: 'signin_with', shape: 'pill', locale: 'zh_CN', width: Math.min(400, el.clientWidth || 320) });
 }
 
-// 用 Google 凭证换本 App 的登录凭证
+// 向 Worker 换登录凭证，先不存：kind = 'google' {credential} / 'password' {name, password} / 'register' {name, password}
+export const authenticate = (kind, body) => callWorker('/auth/' + kind, body, 30000);
+
+// 确认没问题才存进这台手机
+export async function useSession(out) {
+  const patch = { session: out.session, account: out.account };
+  if (out.email) Object.assign(patch, { email: out.email, name: out.name });
+  if (out.loginName) patch.loginName = out.loginName;
+  await db.saveSettings(patch);
+}
+
+// 只用来确认身份、不用的登录凭证：马上作废
+export async function discardSession(out) {
+  try { await callWorker('/auth/logout', { session: out.session }, 10000); } catch { /* 作废不了也只是多一个没人用的凭证 */ }
+}
+
+// 用 Google 凭证换本 App 的登录凭证（测试页用）
 export async function login(credential) {
-  const out = await callWorker('/auth/google', { credential }, 30000);
-  await db.saveSettings({ session: out.session, email: out.email, name: out.name });
+  const out = await authenticate('google', { credential });
+  await useSession(out);
+  return out;
+}
+
+// 给这本账设定（或改）手机号/用户名和密码
+export async function setLogin(name, password) {
+  const out = await post('/auth/set-login', { name, password }, 30000);
+  await db.saveSettings({ loginName: out.loginName });
+  return out;
+}
+
+// 这本账现在的手机号/用户名（顺便存起来，没网时设定页也能显示）
+export async function accountInfo() {
+  const out = await post('/auth/info', {}, 15000);
+  await db.saveSettings({ loginName: out.loginName, account: out.account });
   return out;
 }
 

@@ -174,7 +174,7 @@ export const getSettings = () => dbGet('settings', 'main');
 export function saveSettings(patch) {
   return tx(['settings'], 'readwrite', async (t) => {
     const cur = (await get(t, 'settings', 'main')) || {
-      id: 'main', session: null, email: null, name: null, lastBoatId: null, lastBackupAt: null, lastPhotoExport: {},
+      id: 'main', session: null, account: null, email: null, name: null, loginName: null, lastBoatId: null, lastBackupAt: null, lastPhotoExport: {},
       readOnly: 0, pinHash: null, pinSalt: null,
     };
     const row = { ...cur, ...patch, updatedAt: Date.now() };
