@@ -25,6 +25,46 @@ export function h(tag, props, ...kids) {
 
 export const btn = (label, onClick, cls = '') => h('button', { type: 'button', class: ('btn ' + cls).trim(), onclick: onClick }, label);
 
+// ───────── 图标（线条图，颜色跟文字一样）─────────
+// 每个图标是 24×24 画布上的几条线；c = 圆 [x, y, 半径]，r = 方块 [x, y, 宽, 高, 圆角]
+const ICONS = {
+  back: ['M15 18l-6-6 6-6'],
+  next: ['M9 6l6 6-6 6'],
+  down: ['M6 9l6 6 6-6'],
+  plus: ['M12 5v14M5 12h14'],
+  check: ['M5 12.5l4.5 4.5L19 7'],
+  x: ['M6 6l12 12M18 6L6 18'],
+  camera: ['M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z', { c: [12, 13.5, 3.5] }],
+  pencil: ['M4 20h4L19 9l-4-4L4 16v4z', 'M13.5 6.5l4 4'],
+  receipt: ['M6 3h12v18l-3-2-3 2-3-2-3 2V3z', 'M9 8h6M9 12h6M9 16h3'],
+  calendar: [{ r: [3, 5, 18, 16, 2] }, 'M3 10h18M8 3v4M16 3v4'],
+  boat: ['M3 15h18l-3 5H6l-3-5z', 'M12 3v12', 'M12 4l6 9h-6'],
+  settings: ['M4 6h9M17 6h3M4 12h3M11 12h9M4 18h11M19 18h1', { c: [15, 6, 2] }, { c: [9, 12, 2] }, { c: [17, 18, 2] }],
+  trash: ['M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3'],
+  image: [{ r: [3, 4, 18, 16, 2] }, { c: [9, 10, 2] }, 'M21 16l-5-5-9 9'],
+  cloud: ['M7 18h10a4 4 0 0 0 .5-7.97A6 6 0 0 0 6 9a4.5 4.5 0 0 0 1 9z'],
+  user: [{ c: [12, 8, 4] }, 'M4 21c0-4 4-6 8-6s8 2 8 6'],
+  share: ['M12 4v11M7 10l5 5 5-5M5 20h14'],
+  lock: [{ r: [5, 11, 14, 10, 2] }, 'M8 11V8a4 4 0 0 1 8 0v3'],
+  eye: ['M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z', { c: [12, 12, 3] }],
+  alert: ['M12 3l10 18H2L12 3z', 'M12 10v5M12 18v.5'],
+};
+const SVG = 'http://www.w3.org/2000/svg';
+export function icon(name, cls = '') {
+  const svg = document.createElementNS(SVG, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('class', ('icon ' + cls).trim());
+  svg.setAttribute('aria-hidden', 'true');
+  for (const p of ICONS[name] || []) {
+    let el;
+    if (typeof p === 'string') { el = document.createElementNS(SVG, 'path'); el.setAttribute('d', p); }
+    else if (p.c) { el = document.createElementNS(SVG, 'circle'); ['cx', 'cy', 'r'].forEach((k, i) => el.setAttribute(k, p.c[i])); }
+    else { el = document.createElementNS(SVG, 'rect'); ['x', 'y', 'width', 'height', 'rx'].forEach((k, i) => el.setAttribute(k, p.r[i])); }
+    svg.append(el);
+  }
+  return svg;
+}
+
 export function mount(...nodes) {
   closeLayers();
   document.getElementById('app').replaceChildren(...nodes.flat().filter(Boolean));
@@ -32,7 +72,7 @@ export function mount(...nodes) {
 }
 
 export const topBar = (title, onBack) =>
-  h('header', { class: 'topbar' }, onBack ? btn('‹ 返回', onBack, 'back') : null, h('h1', null, title));
+  h('header', { class: 'topbar' }, onBack ? btn([icon('back'), '返回'], onBack, 'back') : null, h('h1', null, title));
 
 export const section = (title, ...kids) => h('section', { class: 'card stack' }, h('h2', { class: 'sec' }, title), ...kids);
 
@@ -186,16 +226,16 @@ export function dateBar(value, onChange) {
   picker.addEventListener('change', () => set(picker.value));
   paint();
   return h('div', { class: 'datebar' },
-    h('button', { type: 'button', class: 'btn side', 'aria-label': '前一天', onclick: () => set(addDays(v, -1)) }, '◀'),
+    h('button', { type: 'button', class: 'btn side', 'aria-label': '前一天', onclick: () => set(addDays(v, -1)) }, icon('back')),
     mid,
-    h('button', { type: 'button', class: 'btn side', 'aria-label': '后一天', onclick: () => set(addDays(v, 1)) }, '▶'),
+    h('button', { type: 'button', class: 'btn side', 'aria-label': '后一天', onclick: () => set(addDays(v, 1)) }, icon('next')),
     picker);
 }
 
 export const monthBar = (value, onChange) => h('div', { class: 'datebar' },
-  h('button', { type: 'button', class: 'btn side', 'aria-label': '上个月', onclick: () => onChange(addMonths(value, -1)) }, '◀'),
+  h('button', { type: 'button', class: 'btn side', 'aria-label': '上个月', onclick: () => onChange(addMonths(value, -1)) }, icon('back')),
   h('div', { class: 'month-mid' }, formatMonthCN(value)),
-  h('button', { type: 'button', class: 'btn side', 'aria-label': '下个月', onclick: () => onChange(addMonths(value, 1)) }, '▶'));
+  h('button', { type: 'button', class: 'btn side', 'aria-label': '下个月', onclick: () => onChange(addMonths(value, 1)) }, icon('next')));
 
 // ───────── 提示 ─────────
 let toastTimer = 0;

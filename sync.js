@@ -306,7 +306,18 @@ export async function uploadPhotos(max) {
 export async function downloadPhotos(max) {
   let n = 0;
   for (const id of await db.photosToDownload(max)) {
-    const out = await post('/photo/get', { photoId: id }, 60000);
+    let out;
+    try {
+      out = await post('/photo/get', { photoId: id }, 60000);
+    } catch (e) {
+      if (e.code !== 'no_photo') throw e;
+      // 云端没有这张的图档：记下来跳过，不然后面的照片永远轮不到
+      await db.tx(['photos'], 'readwrite', async (t) => {
+        const row = await db.get(t, 'photos', id);
+        if (row) { row.cloudMissing = 1; await db.putRaw(t, 'photos', row); }
+      });
+      continue;
+    }
     const data = base64ToAb(out.image);
     await db.tx(['photos'], 'readwrite', async (t) => {
       const row = await db.get(t, 'photos', id);

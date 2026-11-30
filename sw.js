@@ -2,7 +2,7 @@
 // sw.js —— 离线：第一次联网打开时把全部文件存进手机，之后没网也能用
 // 每次部署新版本，请把 VERSION 加 1，手机下次打开就会换新文件
 
-const VERSION = 8;
+const VERSION = 9;
 const CACHE = 'suanyuzhang-v' + VERSION;
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'ui.js', 'receipts.js', 'calc.js', 'db.js', 'boats.js',
@@ -11,7 +11,8 @@ const FILES = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  // cache: 'reload'：绕过浏览器自己的缓存（GitHub Pages 会让旧文件留 10 分钟），新版本一定存到新文件
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {

@@ -244,7 +244,7 @@ export function photosToDownload(max) {
   return tx(['photos'], 'readonly', async (t) => {
     const ids = [];
     await eachPhoto(t, (p) => {
-      if (!p.data && p.cloudFileId) ids.push(p.id);
+      if (!p.data && p.cloudFileId && !p.cloudMissing) ids.push(p.id);
       return ids.length < max;
     });
     return ids;
@@ -388,7 +388,7 @@ export async function exportPhotosZip(month) {
   return { blob: zip.finish(), count: manifest.length };
 }
 
-// 导入照片 ZIP：本机已经有的照片不动，只补没有的
+// 导入照片 ZIP：本机已经有图档的照片不动，只补没有的（包括只有资料、图档还没拿回来的）
 export async function importPhotosZip(buf) {
   let files;
   try { files = readZip(buf); } catch { throw new UserError('这个文件打不开，可能不是算鱼账的照片备份'); }
@@ -402,7 +402,13 @@ export async function importPhotosZip(buf) {
     const data = byName.get(m.file);
     if (typeof m.id !== 'string' || !data || data.length !== m.bytes) { skipped++; continue; }
     const ok = await tx(['photos'], 'readwrite', async (t) => {
-      if (await get(t, 'photos', m.id)) return false;
+      const cur = await get(t, 'photos', m.id);
+      if (cur?.data) return false;
+      if (cur) { // 只补图档，资料和同步状态不动
+        Object.assign(cur, { data: data.slice().buffer, bytes: data.length, cloudMissing: 0 });
+        await putRaw(t, 'photos', cur);
+        return true;
+      }
       const { file, ...meta } = m;
       await putRaw(t, 'photos', { ...meta, data: data.slice().buffer, syncedAt: null, localRevision: (meta.localRevision || 0) + 1, updatedAt: stamp() });
       return true;
