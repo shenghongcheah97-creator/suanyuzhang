@@ -75,6 +75,8 @@ function startRouter() {
       paintSyncBar();
       if (location.hash === '#/home') route();
     });
+    // 登录凭证失效（例如在别处登出了）：回到登录画面，用同一个帐号再登录
+    window.addEventListener('need-login', () => { toast('请重新登录', 'error'); showLogin(); });
     routerStarted = true;
     sync.startAutoSync();
     ocr.resumeQueue(onQueueChange);
@@ -109,7 +111,7 @@ async function boot() {
     console.error(e);
     return mount(h('p', { class: 'big-text' }, '这台手机打不开资料库。请用 Chrome（安卓）或 Safari（苹果）打开。'));
   }
-  if (!state.settings?.familyCode) return startFirstRun();
+  if (!sync.isLoggedIn(state.settings)) return startFirstRun();
   if (state.settings.pinHash) return showLock(afterUnlock);
   afterUnlock();
 }
@@ -125,7 +127,7 @@ const isStandalone = () => navigator.standalone === true || matchMedia('(display
 
 async function startFirstRun() {
   if (isIOS() && !isStandalone() && !(await db.getMeta('iosGuideDone'))) return showIOSGuide();
-  showWelcome();
+  showLogin();
 }
 
 // iPhone：Safari 里和主屏幕上的资料是分开存的，一定要先装好再开始记账
@@ -142,89 +144,91 @@ function showIOSGuide() {
       const ok = await confirmDialog({ title: '真的不装吗？', text: '在这里记的账，以后装到主屏幕后会看不到。', ok: '我知道，直接用', cancel: '回去安装', danger: true });
       if (!ok) return;
       await db.setMeta('iosGuideDone', 1);
-      showWelcome();
+      showLogin();
     }, 'plain'));
 }
 
-function showWelcome() {
+// ═════════ Google 登录 ═════════
+// 打开 App → 用 Google 登录（只要一次，之后一直保持登录）→ 主页
+async function showLogin() {
+  const box = h('div', { class: 'gbtn' });
+  const msg = h('div', { class: 'stack' });
   mount(
     h('h1', { class: 'title' }, '算鱼账'),
-    h('div', { class: 'stack' },
-      btn('我是第一次用', () => showNewCode(sync.generateFamilyCode(), async (code) => {
-        await db.saveSettings({ familyCode: code, familyNew: 1 }); // 第一次同步时在云端登记
-        await boats.seedDemo();
-        await refreshSettings();
-        startRouter();
-      }), 'primary big'),
-      btn('我有家庭码', () => showEnterCode((code) => restoreWith(code, showWelcome), showWelcome), 'plain big')));
+    h('p', { class: 'big-text' }, '请用 Google 帐号登录'),
+    box, msg,
+    h('p', { class: 'dlg-text', style: 'margin-top:24px' }, '只要登录一次，之后打开就直接进去。换手机时用同一个 Google 帐号登录，资料会自动拿回来。'));
+  try {
+    await sync.renderGoogleButton(box, (credential) => afterGoogle(credential, msg));
+  } catch {
+    msg.replaceChildren(h('div', { class: 'hint red' }, '要连上网才能登录，请检查网络'), btn('再试一次', showLogin, 'primary big'));
+  }
 }
 
-// 换手机：用家庭码从云端拿回全部资料和照片
-async function restoreWith(code, onBack) {
-  const prev = state.settings?.familyCode ?? null;
-  await db.saveSettings({ familyCode: code, familyNew: 0 });
-  await refreshSettings();
-  if (!sync.isConfigured()) {
-    await alertDialog('家庭码已存好。云端还没设定好，等设定好会自动拿回资料。');
-    return startRouter();
-  }
-  const status = h('p', { class: 'big-text' }, '正在从云端拿回资料…');
-  mount(h('h1', { class: 'title' }, '拿回资料'), h('div', { class: 'spinner' }), status, h('p', { class: 'dlg-text' }, '请不要关掉 App'));
+// 读 Google 凭证里的 email（只用来在本机比对，真正的验证在 Worker）
+function credentialEmail(credential) {
   try {
-    const r = await sync.restore((what, n, total) => {
+    const p = credential.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(p), (c) => c.charCodeAt(0)))).email || '';
+  } catch {
+    return '';
+  }
+}
+
+async function afterGoogle(credential, msg) {
+  const prevEmail = state.settings?.email || null;
+  if (prevEmail && credentialEmail(credential) !== prevEmail) {
+    // 被登出后换了别的帐号登录：这台手机的资料是原来那个帐号的，不能混进去
+    msg.replaceChildren(h('div', { class: 'hint red' }, `这台手机的资料属于 ${prevEmail}，请用那个帐号登录。`));
+    return;
+  }
+  msg.replaceChildren(h('div', { class: 'spinner' }), h('p', { class: 'big-text' }, '正在登录…'));
+  try {
+    await sync.login(credential);
+  } catch (e) {
+    msg.replaceChildren(h('div', { class: 'hint red' }, e.userMessage || '登录没有成功，请检查网络再试一次'));
+    return;
+  }
+  await refreshSettings();
+  await setUpAccount();
+}
+
+// 登录后：以前用家庭码记的账跟着搬进帐号；拿回这个帐号在云端的资料；全新的帐号放示范渔船
+async function setUpAccount() {
+  await db.resetSyncState(); // 手机里已有的资料（例如以前用家庭码记的）当成新的，下次同步传进帐号
+  const status = h('p', { class: 'big-text' }, '正在拿回这个帐号的资料…');
+  mount(h('h1', { class: 'title' }, '登录成功'), h('div', { class: 'spinner' }), status, h('p', { class: 'dlg-text' }, '请不要关掉 App'));
+  let photos = 0;
+  try {
+    photos = (await sync.restore((what, n, total) => {
       status.textContent = what === '资料' ? `正在拿回资料…（${n} 笔）` : `照片恢复中 ${n} / ${total}`;
-    });
-    const c = await db.countLocal();
-    await alertDialog(`拿回来了：${c.receipts} 张单，${r.photos} 张照片。`, { title: '好了' });
-    startRouter();
-    go('#/home');
+    })).photos;
   } catch (e) {
     console.error(e);
-    if (e.code === 'no_family') { await db.saveSettings({ familyCode: prev }); await refreshSettings(); } // 错的家庭码不留
-    const msg = e.code === 'no_family' ? '找不到这个家庭码，请再检查一次。' : e.userMessage || '要连上网才能拿回资料，请检查网络再试一次。';
-    mount(
-      h('h1', { class: 'title' }, '拿不回资料'),
-      h('p', { class: 'big-text' }, msg),
-      h('div', { class: 'stack' },
-        btn('再试一次', () => (e.code === 'no_family' ? showEnterCode((c2) => restoreWith(c2, onBack), onBack) : restoreWith(code, onBack)), 'primary big'),
-        e.code === 'no_family' ? btn('返回', onBack, 'plain big') : btn('先进去用，有网会自动拿回', () => startRouter(), 'plain big')));
+    await alertDialog(e.userMessage || '现在连不上云端，资料会在有网时自动拿回。');
   }
+  if (!(await boats.listBoats(true)).length) await boats.seedDemo();
+  const c = await db.countLocal();
+  if (c.receipts) await alertDialog(`这个帐号有 ${c.receipts} 张单、${photos} 张照片，都拿回来了。`, { title: '好了' });
+  startRouter();
+  go('#/home');
 }
 
-// 显示新家庭码：5 秒后才能按「我已经存好了」，再确认一次
-function showNewCode(code, onDone, onBack) {
-  const okBtn = btn('', null, 'primary big');
-  okBtn.disabled = true;
-  let left = 5;
-  const paint = () => { okBtn.textContent = left > 0 ? `请先存好（${left}）` : '我已经存好了'; };
-  paint();
-  const timer = setInterval(() => {
-    left--;
-    paint();
-    if (left <= 0) { clearInterval(timer); okBtn.disabled = false; }
-  }, 1000);
-  okBtn.addEventListener('click', async () => {
-    const ok = await confirmDialog({ title: '真的存好了吗？', text: '换手机或手机坏了，要靠这串家庭码才能找回资料。', ok: '存好了', cancel: '再看一下' });
-    if (ok) { try { await onDone(code); } catch (e) { showError(e); } }
+// 用 Google 再登录一次确认是本人（关闭只读模式、忘记应用锁密码时用）
+function confirmWithGoogle(title) {
+  return new Promise((res) => {
+    let done = false;
+    const box = h('div', { class: 'gbtn' });
+    const finish = (v) => { if (done) return; done = true; close(); res(v); };
+    const close = openLayer([
+      h('h2', { class: 'dlg-title' }, title),
+      h('p', { class: 'dlg-text' }, `请用 ${state.settings?.email || '这个帐号'} 登录确认`),
+      box,
+      btn('取消', () => finish(false), 'plain'),
+    ], { onClose: () => { if (!done) { done = true; res(false); } } });
+    sync.renderGoogleButton(box, (credential) => finish(credentialEmail(credential) === state.settings?.email))
+      .catch(() => { toast('要连上网才能确认', 'error'); finish(false); });
   });
-  mount(
-    onBack ? topBar('新的家庭码', () => { clearInterval(timer); onBack(); }) : h('h1', { class: 'title' }, '这是你家的家庭码'),
-    h('div', { class: 'stack' },
-      h('div', { class: 'code-box' }, sync.formatFamilyCode(code)),
-      btn('复制家庭码', () => copyText(code), 'plain'),
-      h('div', { class: 'hint' }, '请把它抄在纸上，或截图保存，或发给家人保管。换手机时要用它找回资料。'),
-      okBtn));
-}
-
-function showEnterCode(onDone, onBack) {
-  const input = h('input', { type: 'text', class: 'big-input', placeholder: '把家庭码贴在这里', autocomplete: 'off', autocapitalize: 'characters' });
-  const submit = async () => {
-    const code = sync.normalizeFamilyCode(input.value);
-    if (!sync.isValidFamilyCode(code)) return alertDialog('这个家庭码不对，请再检查一次（至少 20 个字）。');
-    try { await onDone(code); } catch (e) { showError(e); }
-  };
-  mount(topBar('输入家庭码', onBack), h('div', { class: 'stack' }, input, btn('确定', submit, 'primary big')));
-  setTimeout(() => input.focus(), 60);
 }
 
 // ═════════ 应用锁 ═════════
@@ -255,10 +259,8 @@ function showLock(onOk) {
       paint();
       if (pin.length === 4) setTimeout(check, 150);
     }, { dot: false }),
-    h('div', { style: 'margin-top:24px' }, btn('忘记密码？用家庭码开', async () => {
-      const v = await textPrompt({ title: '请输入家庭码' });
-      if (v == null) return;
-      if (sync.normalizeFamilyCode(v) !== state.settings.familyCode) return alertDialog('家庭码不对');
+    h('div', { style: 'margin-top:24px' }, btn('忘记密码？用 Google 开', async () => {
+      if (!(await confirmWithGoogle('忘记密码'))) return alertDialog('要用这台手机登录的那个 Google 帐号才行');
       await db.saveSettings({ pinHash: null, pinSalt: null });
       await refreshSettings();
       await alertDialog('已经打开，应用锁也关掉了。要的话可以到「设定」重新开。');
@@ -1074,44 +1076,29 @@ async function pageSettings(show) {
     db.countLocal(), db.listBackups(), db.countPhotos(), db.listConflicts(), db.getMeta('lastSyncAt'), db.getMeta('photoFailSince')]);
   const ro = readOnly();
 
-  const changeCode = async () => {
-    const ok1 = await confirmDialog({ title: '要换家庭码吗？', text: '家庭码是找回资料的钥匙。换了之后，要用新的码才能找回资料。', ok: '要换', danger: true });
-    if (!ok1) return;
-    const ok2 = await confirmDialog({ title: '真的要换吗？', text: '旧的家庭码以后就不用了。', ok: '真的要换', danger: true });
-    if (!ok2) return;
-    const how = await chooseDialog({ title: '新的家庭码', options: [{ label: '生成一个新的', value: 'new' }, { label: '输入已有的', value: 'enter' }] });
-    if (!how) return;
-    const oldCode = s.familyCode;
-    // 换家庭码 = 把这台手机的资料搬到新的家庭码底下（下次同步全部重新上传）
-    // 不做「撤销」：资料已经标成要搬过去，两次确认就是保护
-    const back = () => route();
-    if (how === 'new') {
-      showNewCode(sync.generateFamilyCode(), async (code) => {
-        await db.saveSettings({ familyCode: code, familyNew: 1 });
-        await db.resetSyncState();
-        await refreshSettings();
-        sync.kick();
-        toast('已换家庭码');
-        go('#/settings');
-      }, back);
-    } else {
-      showEnterCode(async (code) => {
-        if (code === oldCode) return back();
-        await db.resetSyncState();
-        restoreWith(code, back); // 拿回那个家庭码的资料；这台手机的资料下次同步会搬过去
-      }, back);
+  // 登出：资料要先全部传上云端，才清掉这台手机的资料（下次登录会拿回来）
+  const doLogout = async () => {
+    if (await db.countPending()) await sync.syncNow();
+    const left = await db.countPending();
+    const photoLeft = (await db.photosToUpload(Infinity)).length;
+    if (left || photoLeft) {
+      return alertDialog(`还有 ${left + photoLeft} 笔资料没传上云端。请连上网，等主页显示「已同步」再登出，不然这些资料会不见。`);
     }
+    const ok = await confirmDialog({ title: '要登出吗？', text: '登出后这台手机上的资料会清掉（云端都还在），下次用同一个 Google 帐号登录会自动拿回来。', ok: '登出', danger: true });
+    if (!ok) return;
+    await sync.logout();
+    await db.deleteDB();
+    location.hash = '';
+    location.reload();
   };
 
   const toggleRO = async () => {
     if (!s.readOnly) {
-      const ok = await confirmDialog({ title: '开启只读模式？', text: '开启后只能看记录和月结，不能开单和修改。关闭时要输入家庭码。', ok: '开启' });
+      const ok = await confirmDialog({ title: '开启只读模式？', text: '开启后只能看记录和月结，不能开单和修改。关闭时要用 Google 再登录一次确认。', ok: '开启' });
       if (!ok) return;
       await db.saveSettings({ readOnly: 1 });
     } else {
-      const v = await textPrompt({ title: '请输入家庭码', hint: '输入对了才能关闭只读模式' });
-      if (v == null) return;
-      if (sync.normalizeFamilyCode(v) !== s.familyCode) return alertDialog('家庭码不对');
+      if (!(await confirmWithGoogle('关闭只读模式'))) return alertDialog('要用这台手机登录的那个 Google 帐号才能关闭');
       await db.saveSettings({ readOnly: 0 });
     }
     await refreshSettings();
@@ -1134,7 +1121,7 @@ async function pageSettings(show) {
       if (p1 !== p2) return alertDialog('两次不一样，请重新设');
       const salt = randomSalt();
       await db.saveSettings({ pinHash: await hashPin(p1, salt), pinSalt: salt });
-      await alertDialog('应用锁已开启。下次打开要输入密码。忘记密码可以用家庭码打开。');
+      await alertDialog('应用锁已开启。下次打开要输入密码。忘记密码可以用 Google 登录打开。');
     }
     route();
   };
@@ -1143,10 +1130,9 @@ async function pageSettings(show) {
   const lastExport = s.lastPhotoExport?.[thisMonth];
   show(
     topBar('设定', () => go('#/home')),
-    section('家庭码',
-      h('div', { class: 'code-box' }, sync.formatFamilyCode(s.familyCode)),
-      btn('复制家庭码', () => copyText(s.familyCode), 'plain'),
-      ro ? null : btn('更换家庭码', changeCode, 'danger-outline')),
+    section('帐号',
+      h('p', null, `已登录：${s.email || ''}`),
+      ro ? null : btn('登出', doLogout, 'danger-outline')),
     section('只读模式',
       h('p', null, s.readOnly ? '现在：开着（只能看，不能改）' : '现在：关着'),
       btn(s.readOnly ? '关闭只读模式' : '开启只读模式', toggleRO, 'plain')),

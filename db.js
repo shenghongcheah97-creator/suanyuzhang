@@ -174,7 +174,7 @@ export const getSettings = () => dbGet('settings', 'main');
 export function saveSettings(patch) {
   return tx(['settings'], 'readwrite', async (t) => {
     const cur = (await get(t, 'settings', 'main')) || {
-      id: 'main', familyCode: null, lastBoatId: null, lastBackupAt: null, lastPhotoExport: {},
+      id: 'main', session: null, email: null, name: null, lastBoatId: null, lastBackupAt: null, lastPhotoExport: {},
       readOnly: 0, pinHash: null, pinSalt: null,
     };
     const row = { ...cur, ...patch, updatedAt: Date.now() };
@@ -287,7 +287,7 @@ export async function exportData() {
   await tx(DATA_STORES, 'readonly', async (t) => {
     for (const s of DATA_STORES) out[s] = await getAll(t, s);
   });
-  return out; // 故意不含家庭码：备份文件可能发到 WhatsApp，不能让人拿去找云端资料
+  return out; // 故意不含登录凭证：备份文件可能发到聊天里，不能让人拿去登录
 }
 
 const isInt = (n) => Number.isInteger(n) && n >= 0;

@@ -13,8 +13,8 @@ import * as db from './db.js';
 import { rebuildAllDerived } from './receipts.js';
 import { todayStr } from './calc.js';
 
-// 易读字符集：去掉 0 O 1 I（输入时一律转大写，所以小写 l 不会出现），共 32 个字
-const CHARSET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// Google 登录的「OAuth 用户端 ID」（公开的），跟 wrangler.toml 的 GOOGLE_CLIENT_ID 要一样
+export const GOOGLE_CLIENT_ID = '293554179442-4n0t2tbm69fvasid269p8e3kld2379su.apps.googleusercontent.com';
 
 // Worker 网址：在电脑上测试（localhost）自动用本机的 wrangler dev；正式网址部署后填进来
 const PROD_WORKER_URL = 'https://suanyuzhang.suanyuzhang-family.workers.dev';
@@ -27,16 +27,45 @@ const PUSH_BATCH = 30;
 const PHOTOS_PER_SYNC = 5;
 const FAIL_BAR_AFTER = 3600000; // 连续失败超过 1 小时才显示黄色提示条
 
-// ───────── 家庭码 ─────────
-export function generateFamilyCode(len = 24) {
-  const bytes = crypto.getRandomValues(new Uint8Array(len));
-  return Array.from(bytes, (b) => CHARSET[b & 31]).join(''); // 32 个字刚好整除 256，没有偏差
+// ───────── Google 登录 ─────────
+// 一个 Google 帐号一本账；登录后 Worker 给一个长期有效的登录凭证（session），存在本机 settings
+export const isLoggedIn = (s) => !!s?.session;
+
+// 载入 Google 的登录按钮程式（要连网；只有登录画面才载入）
+let gisPromise = null;
+function loadGis() {
+  if (window.google?.accounts?.id) return Promise.resolve();
+  if (!gisPromise) {
+    gisPromise = new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = 'https://accounts.google.com/gsi/client';
+      s.async = true;
+      s.onload = () => res();
+      s.onerror = () => { gisPromise = null; rej(new SyncError('offline')); };
+      document.head.append(s);
+    });
+  }
+  return gisPromise;
 }
-// 用户贴上来的家庭码：去空格、横线，转大写
-export const normalizeFamilyCode = (s) => String(s ?? '').toUpperCase().replace(/[\s\-]/g, '');
-export const isValidFamilyCode = (s) => s.length >= 20 && s.length <= 64 && [...s].every((c) => CHARSET.includes(c));
-// 显示时 4 个字一组
-export const formatFamilyCode = (s) => (s || '').match(/.{1,4}/g)?.join(' ') ?? '';
+
+// 在 el 里画出 Google 的「用 Google 登录」按钮；登录成功回传 Google 的 ID 凭证给 onCredential
+export async function renderGoogleButton(el, onCredential) {
+  await loadGis();
+  google.accounts.id.initialize({ client_id: GOOGLE_CLIENT_ID, callback: (r) => onCredential(r.credential), ux_mode: 'popup', auto_select: false });
+  google.accounts.id.renderButton(el, { type: 'standard', theme: 'filled_blue', size: 'large', text: 'signin_with', shape: 'pill', locale: 'zh_CN', width: Math.min(400, el.clientWidth || 320) });
+}
+
+// 用 Google 凭证换本 App 的登录凭证
+export async function login(credential) {
+  const out = await callWorker('/auth/google', { credential }, 30000);
+  await db.saveSettings({ session: out.session, email: out.email, name: out.name });
+  return out;
+}
+
+export async function logout() {
+  try { await post('/auth/logout', {}, 10000); } catch { /* 连不上也照样登出这台手机 */ }
+  window.google?.accounts?.id?.disableAutoSelect?.();
+}
 
 // ───────── 呼叫 Worker ─────────
 export class SyncError extends Error {
@@ -48,26 +77,37 @@ export class SyncError extends Error {
   }
 }
 
-// 家庭码只放在 POST body；「我是第一次用」的手机还没登记过，就带 register:true
-export async function post(path, body, timeout = 30000) {
-  const s = await db.getSettings();
-  if (!s?.familyCode) throw new SyncError('no_code');
+async function callWorker(path, body, timeout) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
     const res = await fetch(WORKER_URL + path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...body, familyCode: s.familyCode, register: s.familyNew === 1 }),
+      body: JSON.stringify(body),
       signal: ctrl.signal,
     });
     let out = null;
     try { out = await res.json(); } catch { /* 不是 JSON 就当失败 */ }
     if (!res.ok || !out) throw new SyncError(out?.error || 'http', out?.message, res.status);
-    if (s.familyNew === 1) await db.saveSettings({ familyNew: 0 }); // 云端已经登记好了
     return out;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// 登录凭证只放在 POST body。被登出了（例如在别处按了登出）就清掉，App 会回到登录画面
+export async function post(path, body, timeout = 30000) {
+  const s = await db.getSettings();
+  if (!s?.session) throw new SyncError('login');
+  try {
+    return await callWorker(path, { ...body, session: s.session }, timeout);
+  } catch (e) {
+    if (e.code === 'login') {
+      await db.saveSettings({ session: null });
+      if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('need-login'));
+    }
+    throw e;
   }
 }
 
@@ -97,7 +137,7 @@ export const kick = () => { syncNow(); };
 
 async function doSync() {
   const s = await db.getSettings();
-  if (!s?.familyCode) return 'disabled';
+  if (!s?.session) return 'disabled';
   clearTimeout(retryTimer);
   try {
     await push();
