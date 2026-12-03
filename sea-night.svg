@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 120">
+<!-- 【Claude（Anthropic）制作】算鱼账 晚上的海和亮着灯的小渔船 -->
+<style>
+.w1{animation:slide 40s linear infinite}
+.w2{animation:slide 28s linear infinite reverse}
+.w3{animation:slide 20s linear infinite}
+.boat{transform-box:fill-box;transform-origin:50% 100%;animation:bob 5s ease-in-out infinite alternate}
+@keyframes slide{to{transform:translateX(-400px)}}
+@keyframes bob{from{transform:translateY(0) rotate(-2deg)}to{transform:translateY(3px) rotate(2deg)}}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<path class="w1" d="M0 48q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0q25.0 -9 50.0 0t50.0 0V120H0Z" fill="#13304a"/>
+<g class="boat"><path d="M236 40h50l-9 13h-33z" fill="#0b1b2c"/><rect x="249" y="27" width="20" height="13" rx="2" fill="#16293d"/><rect x="253" y="30" width="5" height="5" rx="1" fill="#ffd36b"/><rect x="261" y="30" width="5" height="5" rx="1" fill="#ffd36b"/><path d="M275 40V8" stroke="#0b1b2c" stroke-width="2.4" stroke-linecap="round"/><path d="M275 9l13 4.5-13 4.5z" fill="#7c3a3a"/><circle cx="282" cy="24" r="10" fill="#ffd36b" opacity=".25"/><circle cx="282" cy="24" r="3" fill="#ffd36b"/></g>
+<path class="w2" d="M0 64q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0q20.0 -8 40.0 0t40.0 0V120H0Z" fill="#0f2840"/>
+<rect x="306" y="66" width="22" height="2" rx="1" fill="#f6e4a6" opacity=".45"/><rect x="300" y="76" width="34" height="2" rx="1" fill="#f6e4a6" opacity=".45"/><rect x="310" y="88" width="18" height="2" rx="1" fill="#f6e4a6" opacity=".45"/>
+<path class="w3" d="M0 84q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0q25.0 -7 50.0 0t50.0 0V120H0Z" fill="#0b2034"/>
+<g class="w3" fill="none" stroke="#2a4a66" stroke-width="2" stroke-linecap="round" opacity=".55">
+<path d="M30 96q8-4 16 0M150 102q8-4 16 0M262 95q8-4 16 0M430 96q8-4 16 0M550 102q8-4 16 0M662 95q8-4 16 0"/></g>
+</svg>

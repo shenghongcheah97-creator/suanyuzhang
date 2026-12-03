@@ -48,6 +48,8 @@ const ICONS = {
   lock: [{ r: [5, 11, 14, 10, 2] }, 'M8 11V8a4 4 0 0 1 8 0v3'],
   eye: ['M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z', { c: [12, 12, 3] }],
   alert: ['M12 3l10 18H2L12 3z', 'M12 10v5M12 18v.5'],
+  sun: [{ c: [12, 12, 4] }, 'M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4'],
+  moon: ['M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z'],
 };
 const SVG = 'http://www.w3.org/2000/svg';
 export function icon(name, cls = '') {
@@ -78,7 +80,8 @@ export const section = (title, ...kids) => h('section', { class: 'card stack' },
 
 // ───────── 弹出层 ─────────
 const layers = [];
-export function openLayer(content, { onClose, full = false } = {}) {
+// keep：换页、重画页面时不自动关（例如晚上的休息提醒，要她自己按掉）
+export function openLayer(content, { onClose, full = false, keep = false } = {}) {
   const el = h('div', { class: 'layer' + (full ? ' full' : '') }, h('div', { class: 'layer-box stack' }, content));
   document.body.append(el);
   document.body.classList.add('noscroll');
@@ -92,10 +95,11 @@ export function openLayer(content, { onClose, full = false } = {}) {
     onClose?.();
   };
   el._close = close;
+  el._keep = keep;
   return close;
 }
 export function closeLayers() {
-  for (const el of [...layers]) el._close();
+  for (const el of [...layers]) if (!el._keep) el._close();
 }
 
 // 通用「等用户选」弹出层：finish(v) 结束；被关掉（例如换页）当作取消

@@ -2,12 +2,13 @@
 // sw.js —— 离线：第一次联网打开时把全部文件存进手机，之后没网也能用
 // 每次部署新版本，请把 VERSION 加 1，手机下次打开就会换新文件
 
-const VERSION = 9;
+const VERSION = 10;
 const CACHE = 'suanyuzhang-v' + VERSION;
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'ui.js', 'receipts.js', 'calc.js', 'db.js', 'boats.js',
   'prices.js', 'zip.js', 'ocr.js', 'sync.js', 'manifest.json',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png',
+  'sky-day.svg', 'sky-night.svg', 'sea-day.svg', 'sea-night.svg',
 ];
 
 self.addEventListener('install', (e) => {

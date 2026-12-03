@@ -8,7 +8,7 @@ import {
 } from './ui.js';
 import {
   formatRM, formatQty, parseQty, parseMoney, lineAmount, sumTotal, typeKey, priceJump,
-  todayStr, monthOf, formatDateCN, weekdayCN, formatMonthCN, formatDateTime,
+  todayStr, monthOf, formatDateCN, weekdayCN, formatMonthCN, formatDateTime, isNight, isRestTime, nightOf, greeting,
 } from './calc.js';
 import * as db from './db.js';
 import * as boats from './boats.js';
@@ -52,6 +52,7 @@ const routes = [
 let routeSeq = 0;
 async function route() {
   const my = ++routeSeq;
+  document.body.classList.toggle('at-home', (location.hash || '#/home') === '#/home');
   while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
   const hash = location.hash || '#/home';
   for (const [re, fn, blockRO] of routes) {
@@ -100,7 +101,36 @@ async function paintSyncBar() {
 const onQueueChange = () => { if (location.hash === '#/batch' || location.hash === '#/home') route(); };
 
 // ═════════ 启动 ═════════
+// ═════════ 白天 / 晚上 ═════════
+// 按手机时间换背景：白天天亮，晚上天黑；每分钟看一次，切回 App 也看一次
+function applyTheme() {
+  const night = isNight();
+  const root = document.documentElement;
+  if (root.dataset.theme === (night ? 'night' : 'day')) return;
+  root.dataset.theme = night ? 'night' : 'day';
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', night ? '#08142b' : '#cde7f8');
+  if (location.hash === '#/home') route(); // 主页的问候语跟着换
+}
+
+// 晚上 9 点以后打开主页：提醒休息，每晚只提醒一次；不挡着她，按一下就关
+async function maybeRemindRest() {
+  if (!isRestTime() || document.querySelector('.layer')) return;
+  const night = nightOf();
+  if ((await db.getMeta('restReminded')) === night) return;
+  await db.setMeta('restReminded', night);
+  const close = openLayer([
+    h('div', { class: 'rest-moon' }, icon('moon')),
+    h('h2', { class: 'dlg-title' }, '很晚了，该休息了'),
+    h('p', { class: 'dlg-text' }, '今天辛苦了！资料都存好了，明天再算也可以。'),
+    btn('好，我去休息', () => { close(); toast('晚安，好好睡'); }, 'primary big'),
+    btn('还有一点要做', () => close(), 'plain'),
+  ], { keep: true });
+}
+
 async function boot() {
+  applyTheme();
+  setInterval(applyTheme, 60000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') applyTheme(); });
   installGlobal();
   if ('serviceWorker' in navigator) {
     const hadOld = !!navigator.serviceWorker.controller;
@@ -400,7 +430,10 @@ async function pageHome(show) {
   const tile = (ic, text, hash) => btn([icon(ic, 'tile-icon'), h('span', null, text)], () => go(hash), 'home-tile');
   show(
     h('header', { class: 'home-head' },
-      h('div', null, h('h1', { class: 'app-name' }, '算鱼账'), h('div', { class: 'home-date' }, `${formatDateCN(today)}　${weekdayCN(today)}`)),
+      h('div', null,
+        h('h1', { class: 'app-name' }, '算鱼账'),
+        h('div', { class: 'greet' }, icon(isNight() ? 'moon' : 'sun'), greeting()),
+        h('div', { class: 'home-date' }, `${formatDateCN(today)}　${weekdayCN(today)}`)),
       h('button', {
         type: 'button', class: 'status',
         onclick: async () => {
@@ -410,6 +443,7 @@ async function pageHome(show) {
       }, h('span', { class: 'dot ' + dot }), label)),
     queue.length ? btn([icon('camera'), `还有 ${queue.length} 张照片没核对`, icon('next')], () => go('#/batch'), 'queue-btn') : null,
     ro ? h('div', { class: 'hint' }, '只读模式：只能看，不能改') : null,
+    isRestTime() ? h('div', { class: 'rest-note' }, icon('moon'), '很晚了，不要工作了，早点休息吧') : null,
     h('button', { type: 'button', class: 'summary-card', onclick: () => { state.recBoat = null; state.recMonth = monthOf(today); go('#/records'); } },
       h('div', { class: 'sum-label' }, `今天 ${todays.length} 张单`),
       h('div', { class: 'sum-big' }, h('small', null, 'RM '), formatRM(todays.reduce((s, r) => s + r.totalCents, 0))),
@@ -420,6 +454,7 @@ async function pageHome(show) {
       tile('calendar', '月结', '#/monthly'),
       ro ? null : tile('boat', '渔船管理', '#/boats'),
       tile('settings', '设定', '#/settings')));
+  maybeRemindRest();
 }
 
 // ═════════ 开新单 ═════════
@@ -1302,7 +1337,7 @@ async function pageSettings(show) {
         h('div', { class: 'grow' }, `${formatDateTime(b.createdAt)}（${b.receipts} 张单）`),
         btn('导出', () => shareOrDownload(new Blob([b.json], { type: 'application/json' }), `算鱼账自动备份-${todayStr(new Date(b.createdAt))}.json`), 'small-btn')))
         : h('p', null, '还没有自动备份')),
-    h('p', { class: 'version' }, '算鱼账　第 9 版'));
+    h('p', { class: 'version' }, '算鱼账　第 10 版'));
 }
 
 // ═════════ 同步冲突 ═════════
