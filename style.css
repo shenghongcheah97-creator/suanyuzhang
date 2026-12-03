@@ -362,3 +362,4 @@ small { font-size: .6em; font-weight: 700; }
 .fb-meta { font-size: 20px; font-weight: 600; color: var(--ink-2); }
 .fb-card.done { opacity: .8; }
 .btn.home-link { margin-top: 16px; font-size: 22px; background: var(--glass); }
+.fb-from { font-size: 22px; font-weight: 800; color: var(--brand-text); }

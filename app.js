@@ -26,7 +26,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 15; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 16; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -354,6 +354,22 @@ function confirmIdentity(title) {
     ], { onClose: () => { if (!done) { done = true; res(false); } } });
     sync.renderGoogleButton(box, (credential) => check('google', { credential }))
       .catch(() => box.replaceChildren());
+  });
+}
+
+// 输入口令（字会遮住，可以按「显示」）；取消回传 null
+function askSecret(title) {
+  return new Promise((res) => {
+    let done = false;
+    const input = h('input', { type: 'password', class: 'big-input', maxlength: '128', autocomplete: 'off', placeholder: '口令' });
+    const finish = (v) => { if (done) return; done = true; close(); res(v); };
+    const show = btn('显示', () => { input.type = input.type === 'password' ? 'text' : 'password'; show.textContent = input.type === 'password' ? '显示' : '遮住'; }, 'plain');
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') finish(input.value || null); });
+    const close = openLayer([
+      h('h2', { class: 'dlg-title' }, title), input, show,
+      h('div', { class: 'row2' }, btn('取消', () => finish(null), 'plain'), btn('确定', () => finish(input.value || null), 'primary')),
+    ], { onClose: () => { if (!done) { done = true; res(null); } } });
+    setTimeout(() => input.focus(), 60);
   });
 }
 
@@ -1305,6 +1321,23 @@ async function pageSettings(show) {
     route();
   };
 
+  // 管理员：输入口令后，这台手机看得到所有帐号的意见
+  const adminBox = () => section('管理员',
+    h('p', null, s.admin ? '这台手机是管理员：意见箱看得到所有人写的意见。' : '输入管理员口令后，这台手机可以看到所有人写的意见。'),
+    s.admin
+      ? btn('退出管理员', async () => {
+        try { await sync.adminLogout(); toast('已退出管理员'); route(); } catch (e) { showError(e); }
+      }, 'plain')
+      : btn([icon('lock'), '输入管理员口令'], async () => {
+        const pw = await askSecret('管理员口令');
+        if (!pw) return;
+        try {
+          await sync.adminLogin(pw);
+          await alertDialog('好了。这台手机现在是管理员，意见箱看得到所有人写的意见。要收通知的话，打开上面的「有人写意见时通知我」。', { title: '已开启管理员' });
+          route();
+        } catch (e) { showError(e); }
+      }, 'plain'));
+
   // 通知：每台手机自己选要收哪几种
   const notifyBox = () => {
     if (!sync.pushSupported()) {
@@ -1334,7 +1367,7 @@ async function pageSettings(show) {
       blocked ? h('div', { class: 'hint red' }, '手机把通知挡住了。请到手机的「设定 → 应用 → 算鱼账（或 Chrome）→ 通知」打开。') : null,
       sw('rest', '晚上 9 点提醒休息', '算鱼账关着也会跳通知'),
       sw('problems', '出问题时提醒', '照片存不进 Google Drive、拍照识别一直失败、资料传不上云端'),
-      sw('feedback', '有人写意见时通知我', '另一台手机在「意见箱」写了意见，马上跳通知'),
+      sw('feedback', '有人写意见时通知我', s.admin ? '管理员：任何人写了意见都会马上跳通知' : '同一个帐号的另一台手机写了意见，马上跳通知'),
       (n.rest || n.problems || n.feedback) && !blocked ? btn([icon('check'), '发一个测试通知'], async () => {
         try { await sync.testPush(); toast('已发出，请看手机上方'); } catch (e) { showError(e); }
       }, 'plain') : null);
@@ -1353,6 +1386,7 @@ async function pageSettings(show) {
       ro ? null : btn(s.loginName ? '改手机号/用户名或密码' : '设定手机号或用户名登录', async () => { await editLogin(); route(); }, 'plain'),
       ro ? null : btn('登出', doLogout, 'danger-outline')),
     notifyBox(),
+    adminBox(),
     section('只读模式',
       h('p', null, s.readOnly ? '现在：开着（只能看，不能改）' : '现在：关着'),
       btn(s.readOnly ? '关闭只读模式' : '开启只读模式', toggleRO, 'plain')),
@@ -1392,7 +1426,9 @@ const PAGE_NAMES = [['#/home', '主页'], ['#/new', '开新单'], ['#/photo', '�
   ['#/item', '鱼名'], ['#/monthly', '月结'], ['#/settings', '设定'], ['#/conflicts', '需要检查的资料']];
 const pageName = (hash) => PAGE_NAMES.find(([p]) => hash === p || hash.startsWith(p + '/'))?.[1] || '主页';
 
-function feedbackCard(f, { queued = false } = {}) {
+const whoAmI = () => { const s = state.settings || {}; return String(s.name || s.loginName || s.email || '').slice(0, 40); };
+
+function feedbackCard(f, { queued = false, admin = false } = {}) {
   const c = f.context || {};
   const card = h('section', { class: 'card stack fb-card' + (f.done ? ' done' : '') },
     h('div', { class: 'fb-top' },
@@ -1400,10 +1436,15 @@ function feedbackCard(f, { queued = false } = {}) {
       queued ? h('span', { class: 'tag yellow' }, '还没送出') : f.done ? h('span', { class: 'tag green' }, '处理好了') : h('span', { class: 'tag' }, '还没处理')),
     f.tags?.length ? h('div', { class: 'chips' }, f.tags.map((t) => h('span', { class: 'tag' }, t))) : null,
     f.text ? h('p', { class: 'fb-body' }, f.text) : null,
+    admin && f.from ? h('div', { class: 'fb-from' }, `来自：${f.from}`) : null,
     h('div', { class: 'fb-meta' }, [c.version, c.page ? `在「${c.page}」写的` : ''].filter(Boolean).join('　')));
   if (!queued) {
     card.append(btn(f.done ? '改回没处理' : [icon('check'), '标成处理好了'], async () => {
-      try { await sync.markFeedback(f.id, !f.done); toast(f.done ? '已改回没处理' : '已标成处理好了'); route(); } catch (e) { showError(e); }
+      try {
+        await (admin ? sync.markAnyFeedback(f.id, !f.done) : sync.markFeedback(f.id, !f.done));
+        toast(f.done ? '已改回没处理' : '已标成处理好了');
+        route();
+      } catch (e) { showError(e); }
     }, 'plain'));
   }
   return card;
@@ -1425,7 +1466,7 @@ async function pageFeedback(show) {
     try {
       const r = await sync.sendFeedback({
         id: crypto.randomUUID(), text, tags: [...picked],
-        context: { version: `第 ${APP_VERSION} 版`, page: pageName(prevHash), device: navigator.userAgent.slice(0, 200), writtenAt: Date.now() },
+        context: { version: `第 ${APP_VERSION} 版`, page: pageName(prevHash), device: navigator.userAgent.slice(0, 200), from: whoAmI(), writtenAt: Date.now() },
       });
       await alertDialog(r === 'sent' ? '已经送出了，谢谢！' : '现在没网，先存在手机里，有网会自动送出。', { title: '收到了' });
       route();
@@ -1442,13 +1483,25 @@ async function pageFeedback(show) {
       h('p', null, '点下面的，或写几个字都可以。不会打字的话，可以按键盘上的麦克风说话。'),
       chips, ta,
       btn([icon('check'), '送出'], send, 'primary big')),
-    h('h2', { class: 'sec' }, '以前写的'),
+    h('h2', { class: 'sec' }, state.settings?.admin ? '所有人写的（管理员）' : '以前写的'),
     listBox);
   const queued = await sync.feedbackOutbox();
   try {
-    const { items } = await sync.listFeedback();
+    let admin = !!state.settings?.admin;
+    let items;
+    if (admin) {
+      try {
+        ({ items } = await sync.listAllFeedback());
+      } catch (e) {
+        if (e.code !== 'not_admin') throw e;
+        admin = false; // 云端说已经不是管理员（例如登出过）：改回只看自己的
+        await db.saveSettings({ admin: 0 });
+        await refreshSettings();
+      }
+    }
+    if (!admin) ({ items } = await sync.listFeedback());
     const rest = items.filter((f) => !queued.some((q) => q.id === f.id));
-    const cards = [...queued.map((f) => feedbackCard(f, { queued: true })), ...rest.map((f) => feedbackCard(f))];
+    const cards = [...queued.map((f) => feedbackCard(f, { queued: true })), ...rest.map((f) => feedbackCard(f, { admin }))];
     listBox.replaceChildren(...(cards.length ? cards : [h('p', { class: 'big-text' }, '还没有意见。')]));
   } catch {
     listBox.replaceChildren(...queued.map((f) => feedbackCard(f, { queued: true })), h('div', { class: 'hint' }, '要连上网才看得到以前的意见。'));

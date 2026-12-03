@@ -164,6 +164,18 @@ export function flushFeedback() {
 export const listFeedback = () => post('/feedback/list', {}, 20000);
 export const markFeedback = (id, done) => post('/feedback/done', { id, done: done ? 1 : 0 }, 20000);
 
+// ───────── 管理员（看所有帐号的意见）─────────
+export async function adminLogin(password) {
+  await post('/admin/login', { password }, 20000);
+  await db.saveSettings({ admin: 1 });
+}
+export async function adminLogout() {
+  await post('/admin/logout', {}, 20000);
+  await db.saveSettings({ admin: 0 });
+}
+export const listAllFeedback = () => post('/admin/feedback/list', {}, 20000);
+export const markAnyFeedback = (id, done) => post('/admin/feedback/done', { id, done: done ? 1 : 0 }, 20000);
+
 export async function logout() {
   if (pushSupported()) {
     // 不等它：浏览器还没装好 service worker 时 ready 会一直等
