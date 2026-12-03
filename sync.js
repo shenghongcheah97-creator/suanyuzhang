@@ -92,7 +92,55 @@ export async function accountInfo() {
   return out;
 }
 
+// ───────── 手机通知（Web Push）─────────
+// 公开金钥（不是机密），跟 Worker 的 VAPID_PUBLIC_KEY 要一样
+export const VAPID_PUBLIC_KEY = 'BIeeqOW7M4U3jHePWPG8bOH1a7TWivZt7aa7NNhKmLM7JIiWKPystbfO3A5SmX4S9HJg-wCA7aDf1P_agxOrnO8';
+export const pushSupported = () => typeof window !== 'undefined' && 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const keyBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+const pushReg = () => navigator.serviceWorker.ready;
+
+// prefs = { rest: 0/1 晚上提醒休息, problems: 0/1 出问题时 }；全关 = 这台手机不收通知
+export async function setNotify(prefs) {
+  const reg = await pushReg();
+  let sub = await reg.pushManager.getSubscription();
+  if (!prefs.rest && !prefs.problems) {
+    if (sub) {
+      try { await post('/push/unsubscribe', { endpoint: sub.endpoint }, 15000); } catch { /* 云端那边下次发不到会自己拿掉 */ }
+      await sub.unsubscribe().catch(() => {});
+    }
+    await db.saveSettings({ notify: prefs, notifyEndpoint: null });
+    return;
+  }
+  if ((await Notification.requestPermission()) !== 'granted') {
+    throw new SyncError('denied', '手机没有允许通知。请到手机的「设定 → 应用 → 算鱼账（或 Chrome）→ 通知」打开，再试一次。');
+  }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID_PUBLIC_KEY) });
+  await post('/push/subscribe', { subscription: sub.toJSON(), prefs }, 15000);
+  await db.saveSettings({ notify: prefs, notifyEndpoint: sub.endpoint });
+}
+
+// 打开 App 时：推送地址换了（浏览器会不定时换）就重新告诉云端
+export async function refreshPush() {
+  const s = await db.getSettings();
+  const prefs = s?.notify;
+  if (!pushSupported() || !prefs || (!prefs.rest && !prefs.problems) || Notification.permission !== 'granted') return;
+  const reg = await pushReg();
+  const sub = await reg.pushManager.getSubscription();
+  if (!sub || sub.endpoint !== s.notifyEndpoint) await setNotify(prefs);
+}
+
+export async function testPush() {
+  const sub = await (await pushReg()).pushManager.getSubscription();
+  if (!sub) throw new SyncError('no_sub', '这台手机还没开通知');
+  await post('/push/test', { endpoint: sub.endpoint }, 20000);
+}
+
 export async function logout() {
+  if (pushSupported()) {
+    // 不等它：浏览器还没装好 service worker 时 ready 会一直等
+    Promise.race([pushReg(), new Promise((r) => setTimeout(r, 2000))])
+      .then((reg) => reg?.pushManager.getSubscription()).then((sub) => sub?.unsubscribe()).catch(() => {});
+  }
   try { await post('/auth/logout', {}, 10000); } catch { /* 连不上也照样登出这台手机 */ }
   window.google?.accounts?.id?.disableAutoSelect?.();
 }

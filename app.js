@@ -80,6 +80,7 @@ function startRouter() {
     window.addEventListener('need-login', () => { toast('请重新登录', 'error'); showLogin(); });
     routerStarted = true;
     sync.startAutoSync();
+    sync.refreshPush().catch(() => {}); // 推送地址换了就重新登记
     ocr.resumeQueue(onQueueChange);
   }
   if (!location.hash || location.hash === '#') location.hash = '#/home';
@@ -302,7 +303,7 @@ async function afterLogin(kind, body, msg) {
 async function setUpAccount(fresh) {
   if (fresh) await db.resetSyncState();
   const status = h('p', { class: 'big-text' }, '正在拿回这个帐号的资料…');
-  mount(h('h1', { class: 'title' }, '登录成功'), h('div', { class: 'spinner' }), status, h('p', { class: 'dlg-text' }, '请不要关掉 App'));
+  mount(h('h1', { class: 'title' }, '登录成功'), h('div', { class: 'spinner' }), status, h('p', { class: 'dlg-text' }, '请不要关掉算鱼账'));
   let photos = 0;
   try {
     photos = (await sync.restore((what, n, total) => {
@@ -1299,6 +1300,40 @@ async function pageSettings(show) {
     route();
   };
 
+  // 通知：每台手机自己选要收哪几种
+  const notifyBox = () => {
+    if (!sync.pushSupported()) {
+      return section('通知', h('p', null, isIOS() && !isStandalone() ? '要先把「算鱼账」加到主屏幕，从桌面打开，才能收通知。' : '这台手机不支持通知。'));
+    }
+    const n = s.notify || {};
+    const blocked = Notification.permission === 'denied';
+    const flip = async (key) => {
+      const next = { rest: n.rest ? 1 : 0, problems: n.problems ? 1 : 0 };
+      next[key] = next[key] ? 0 : 1;
+      const close = openLayer([h('div', { class: 'spinner' }), h('p', { class: 'big-text' }, '正在设定通知…')]);
+      try {
+        await sync.setNotify(next);
+        close();
+        toast(next[key] ? '已开启，手机会收到通知' : '已关闭');
+      } catch (e) {
+        close();
+        showError(e);
+      }
+      route();
+    };
+    const sw = (key, label, sub) => btn([
+      h('span', { class: 'grow sw-text' }, h('b', null, label), h('span', null, sub)),
+      h('span', { class: 'switch' + (n[key] ? ' on' : '') }, n[key] ? '开' : '关'),
+    ], () => flip(key), 'row sw-row');
+    return section('通知',
+      blocked ? h('div', { class: 'hint red' }, '手机把通知挡住了。请到手机的「设定 → 应用 → 算鱼账（或 Chrome）→ 通知」打开。') : null,
+      sw('rest', '晚上 9 点提醒休息', '算鱼账关着也会跳通知'),
+      sw('problems', '出问题时提醒', '照片存不进 Google Drive、拍照识别一直失败、资料传不上云端'),
+      (n.rest || n.problems) && !blocked ? btn([icon('check'), '发一个测试通知'], async () => {
+        try { await sync.testPush(); toast('已发出，请看手机上方'); } catch (e) { showError(e); }
+      }, 'plain') : null);
+  };
+
   const thisMonth = monthOf(todayStr());
   const lastExport = s.lastPhotoExport?.[thisMonth];
   // 手机号/用户名：先显示手机里记得的，有网再问云端（别的手机可能改过）
@@ -1311,6 +1346,7 @@ async function pageSettings(show) {
       loginLine,
       ro ? null : btn(s.loginName ? '改手机号/用户名或密码' : '设定手机号或用户名登录', async () => { await editLogin(); route(); }, 'plain'),
       ro ? null : btn('登出', doLogout, 'danger-outline')),
+    notifyBox(),
     section('只读模式',
       h('p', null, s.readOnly ? '现在：开着（只能看，不能改）' : '现在：关着'),
       btn(s.readOnly ? '关闭只读模式' : '开启只读模式', toggleRO, 'plain')),
@@ -1337,7 +1373,7 @@ async function pageSettings(show) {
         h('div', { class: 'grow' }, `${formatDateTime(b.createdAt)}（${b.receipts} 张单）`),
         btn('导出', () => shareOrDownload(new Blob([b.json], { type: 'application/json' }), `算鱼账自动备份-${todayStr(new Date(b.createdAt))}.json`), 'small-btn')))
         : h('p', null, '还没有自动备份')),
-    h('p', { class: 'version' }, '算鱼账　第 10 版'));
+    h('p', { class: 'version' }, '算鱼账　第 11 版'));
 }
 
 // ═════════ 同步冲突 ═════════

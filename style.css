@@ -344,3 +344,10 @@ small { font-size: .6em; font-weight: 700; }
 .rest-note .icon { width: 34px; height: 34px; flex: none; color: #f6e4a6; }
 .rest-moon { width: 104px; height: 104px; margin: 4px auto 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 35% 30%, #22375a, #0b1730); color: #f6e4a6; box-shadow: 0 0 0 8px rgba(246, 228, 166, .12); }
 .rest-moon .icon { width: 58px; height: 58px; stroke-width: 2; }
+
+/* ───── 通知开关 ───── */
+.btn.sw-row { gap: 12px; }
+.sw-text { display: flex; flex-direction: column; text-align: left; }
+.sw-text span { font-size: 20px; font-weight: 600; color: var(--ink-2); }
+.switch { flex: none; min-width: 76px; padding: 6px 14px; border-radius: 999px; font-size: 22px; font-weight: 900; text-align: center; background: var(--chip); color: var(--ink-2); }
+.switch.on { background: var(--brand); color: #fff; }
