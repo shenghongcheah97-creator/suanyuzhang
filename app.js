@@ -1373,7 +1373,7 @@ async function pageSettings(show) {
         h('div', { class: 'grow' }, `${formatDateTime(b.createdAt)}（${b.receipts} 张单）`),
         btn('导出', () => shareOrDownload(new Blob([b.json], { type: 'application/json' }), `算鱼账自动备份-${todayStr(new Date(b.createdAt))}.json`), 'small-btn')))
         : h('p', null, '还没有自动备份')),
-    h('p', { class: 'version' }, '算鱼账　第 11 版'));
+    h('p', { class: 'version' }, '算鱼账　第 12 版'));
 }
 
 // ═════════ 同步冲突 ═════════

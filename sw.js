@@ -2,13 +2,13 @@
 // sw.js —— 离线：第一次联网打开时把全部文件存进手机，之后没网也能用
 // 每次部署新版本，请把 VERSION 加 1，手机下次打开就会换新文件
 
-const VERSION = 11;
+const VERSION = 12;
 const CACHE = 'suanyuzhang-v' + VERSION;
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'ui.js', 'receipts.js', 'calc.js', 'db.js', 'boats.js',
   'prices.js', 'zip.js', 'ocr.js', 'sync.js', 'manifest.json',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png',
-  'sky-day.svg', 'sky-night.svg', 'sea-day.svg', 'sea-night.svg',
+  'sky-day.svg', 'sky-night.svg', 'sea-day.svg', 'sea-night.svg', 'badge-96.png',
 ];
 
 self.addEventListener('install', (e) => {
@@ -23,11 +23,13 @@ self.addEventListener('activate', (e) => {
 });
 
 // 手机通知：云端送来的内容已经解密，这里只负责显示；点通知就打开 App
+const abs = (f) => new URL(f, self.registration.scope).href;
 self.addEventListener('push', (e) => {
   let d = {};
   try { d = e.data ? e.data.json() : {}; } catch { /* 格式不对就显示预设文字 */ }
   e.waitUntil(self.registration.showNotification(String(d.title || '算鱼账').slice(0, 60), {
-    body: String(d.body || '').slice(0, 200), icon: 'icon-192.png', badge: 'icon-192.png', lang: 'zh-CN',
+    // icon = 通知右边的大图（彩色 App 图标）；badge = 状态栏小图标，Android 只看透明度，所以要白色小鱼 + 透明底
+    body: String(d.body || '').slice(0, 200), icon: abs('icon-192.png'), badge: abs('badge-96.png'), lang: 'zh-CN',
     tag: d.tag || 'suanyuzhang', renotify: true, data: { url: typeof d.url === 'string' && d.url.startsWith('./') ? d.url : './' },
   }));
 });
