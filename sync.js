@@ -99,11 +99,12 @@ export const pushSupported = () => typeof window !== 'undefined' && 'serviceWork
 const keyBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
 const pushReg = () => navigator.serviceWorker.ready;
 
-// prefs = { rest: 0/1 晚上提醒休息, problems: 0/1 出问题时 }；全关 = 这台手机不收通知
+// prefs = { rest 晚上提醒休息, problems 出问题时, feedback 有人写意见 }（0/1）；全关 = 这台手机不收通知
+const anyOn = (p) => !!(p && (p.rest || p.problems || p.feedback));
 export async function setNotify(prefs) {
   const reg = await pushReg();
   let sub = await reg.pushManager.getSubscription();
-  if (!prefs.rest && !prefs.problems) {
+  if (!anyOn(prefs)) {
     if (sub) {
       try { await post('/push/unsubscribe', { endpoint: sub.endpoint }, 15000); } catch { /* 云端那边下次发不到会自己拿掉 */ }
       await sub.unsubscribe().catch(() => {});
@@ -123,7 +124,7 @@ export async function setNotify(prefs) {
 export async function refreshPush() {
   const s = await db.getSettings();
   const prefs = s?.notify;
-  if (!pushSupported() || !prefs || (!prefs.rest && !prefs.problems) || Notification.permission !== 'granted') return;
+  if (!pushSupported() || !prefs || !anyOn(prefs) || Notification.permission !== 'granted') return;
   const reg = await pushReg();
   const sub = await reg.pushManager.getSubscription();
   if (!sub || sub.endpoint !== s.notifyEndpoint) await setNotify(prefs);
@@ -134,6 +135,34 @@ export async function testPush() {
   if (!sub) throw new SyncError('no_sub', '这台手机还没开通知');
   await post('/push/test', { endpoint: sub.endpoint }, 20000);
 }
+
+// ───────── 意见箱 ─────────
+// 先存进这台手机的「待送出」，马上试着送；没网就等下次同步再送（同一个 id 云端不会重复）
+const FB_KEY = 'feedbackOutbox';
+export const feedbackOutbox = async () => (await db.getMeta(FB_KEY)) || [];
+export async function sendFeedback(fb) {
+  await db.setMeta(FB_KEY, [...(await feedbackOutbox()), fb]);
+  try { await flushFeedback(); } catch { /* 下次同步再送 */ }
+  return (await feedbackOutbox()).some((x) => x.id === fb.id) ? 'queued' : 'sent';
+}
+let fbBusy = null;
+export function flushFeedback() {
+  if (!fbBusy) {
+    fbBusy = (async () => {
+      for (const fb of await feedbackOutbox()) {
+        try {
+          await post('/feedback/send', fb, 20000);
+        } catch (e) {
+          if (e.code !== 'bad_request') throw e; // 没网之类：留着下次再送
+        }
+        await db.setMeta(FB_KEY, (await feedbackOutbox()).filter((x) => x.id !== fb.id)); // 送出了（或格式坏了送不出）就拿掉
+      }
+    })().finally(() => { fbBusy = null; });
+  }
+  return fbBusy;
+}
+export const listFeedback = () => post('/feedback/list', {}, 20000);
+export const markFeedback = (id, done) => post('/feedback/done', { id, done: done ? 1 : 0 }, 20000);
 
 export async function logout() {
   if (pushSupported()) {
@@ -232,6 +261,7 @@ async function doSync() {
   }
   // 照片另外处理：失败只等下次再试，不影响资料同步
   try {
+    await flushFeedback().catch(() => {}); // 意见送不出不影响照片
     await uploadPhotos(PHOTOS_PER_SYNC);
     await downloadPhotos(PHOTOS_PER_SYNC);
     await db.delMeta('photoFailSince');

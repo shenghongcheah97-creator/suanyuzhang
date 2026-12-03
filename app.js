@@ -26,6 +26,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
+const APP_VERSION = 13; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -47,14 +48,17 @@ const routes = [
   [/^#\/item\/([^/]+)$/, pageItem, true],
   [/^#\/monthly$/, pageMonthly],
   [/^#\/settings$/, pageSettings],
+  [/^#\/feedback$/, pageFeedback],
 ];
 
 let routeSeq = 0;
+let prevHash = '';
 async function route() {
   const my = ++routeSeq;
   document.body.classList.toggle('at-home', (location.hash || '#/home') === '#/home');
   while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
   const hash = location.hash || '#/home';
+  if (hash !== '#/feedback') prevHash = hash; // 写意见时记下她刚才在哪一页
   for (const [re, fn, blockRO] of routes) {
     const m = re.exec(hash);
     if (!m) continue;
@@ -454,7 +458,8 @@ async function pageHome(show) {
       tile('receipt', '看记录', '#/records'),
       tile('calendar', '月结', '#/monthly'),
       ro ? null : tile('boat', '渔船管理', '#/boats'),
-      tile('settings', '设定', '#/settings')));
+      tile('settings', '设定', '#/settings')),
+    btn([icon('pencil'), '哪里不好用？写下来'], () => go('#/feedback'), 'plain home-link'));
   maybeRemindRest();
 }
 
@@ -1308,7 +1313,7 @@ async function pageSettings(show) {
     const n = s.notify || {};
     const blocked = Notification.permission === 'denied';
     const flip = async (key) => {
-      const next = { rest: n.rest ? 1 : 0, problems: n.problems ? 1 : 0 };
+      const next = { rest: n.rest ? 1 : 0, problems: n.problems ? 1 : 0, feedback: n.feedback ? 1 : 0 };
       next[key] = next[key] ? 0 : 1;
       const close = openLayer([h('div', { class: 'spinner' }), h('p', { class: 'big-text' }, '正在设定通知…')]);
       try {
@@ -1329,7 +1334,8 @@ async function pageSettings(show) {
       blocked ? h('div', { class: 'hint red' }, '手机把通知挡住了。请到手机的「设定 → 应用 → 算鱼账（或 Chrome）→ 通知」打开。') : null,
       sw('rest', '晚上 9 点提醒休息', '算鱼账关着也会跳通知'),
       sw('problems', '出问题时提醒', '照片存不进 Google Drive、拍照识别一直失败、资料传不上云端'),
-      (n.rest || n.problems) && !blocked ? btn([icon('check'), '发一个测试通知'], async () => {
+      sw('feedback', '有人写意见时通知我', '另一台手机在「意见箱」写了意见，马上跳通知'),
+      (n.rest || n.problems || n.feedback) && !blocked ? btn([icon('check'), '发一个测试通知'], async () => {
         try { await sync.testPush(); toast('已发出，请看手机上方'); } catch (e) { showError(e); }
       }, 'plain') : null);
   };
@@ -1373,7 +1379,80 @@ async function pageSettings(show) {
         h('div', { class: 'grow' }, `${formatDateTime(b.createdAt)}（${b.receipts} 张单）`),
         btn('导出', () => shareOrDownload(new Blob([b.json], { type: 'application/json' }), `算鱼账自动备份-${todayStr(new Date(b.createdAt))}.json`), 'small-btn')))
         : h('p', null, '还没有自动备份')),
-    h('p', { class: 'version' }, '算鱼账　第 12 版'));
+    btn([icon('pencil'), '意见箱'], () => go('#/feedback'), 'plain'),
+    h('p', { class: 'version' }, `算鱼账　第 ${APP_VERSION} 版`));
+}
+
+// ═════════ 意见箱 ═════════
+// 妈妈点几个现成的、或写几个字（可以按键盘上的麦克风说话）→ 送到云端，另一台手机马上收到通知
+// 没网就先存在手机里，有网同步时自动送出。下面列出以前的意见，处理好了可以标起来
+const FEEDBACK_TAGS = ['字太小', '看不懂', '算错钱', '拍照认不出', '太慢', '按错了', '其他']; // 跟 worker.js 的一样
+const PAGE_NAMES = [['#/home', '主页'], ['#/new', '开新单'], ['#/photo', '拍照'], ['#/batch', '拍很多张'], ['#/edit', '开单页'], ['#/confirm', '核对页'],
+  ['#/saved', '保存好'], ['#/records', '看记录'], ['#/receipt', '单据'], ['#/trash', '回收站'], ['#/boats', '渔船管理'], ['#/boat', '渔船'],
+  ['#/item', '鱼名'], ['#/monthly', '月结'], ['#/settings', '设定'], ['#/conflicts', '需要检查的资料']];
+const pageName = (hash) => PAGE_NAMES.find(([p]) => hash === p || hash.startsWith(p + '/'))?.[1] || '主页';
+
+function feedbackCard(f, { queued = false } = {}) {
+  const c = f.context || {};
+  const card = h('section', { class: 'card stack fb-card' + (f.done ? ' done' : '') },
+    h('div', { class: 'fb-top' },
+      h('span', null, formatDateTime(f.createdAt || c.writtenAt || Date.now())),
+      queued ? h('span', { class: 'tag yellow' }, '还没送出') : f.done ? h('span', { class: 'tag green' }, '处理好了') : h('span', { class: 'tag' }, '还没处理')),
+    f.tags?.length ? h('div', { class: 'chips' }, f.tags.map((t) => h('span', { class: 'tag' }, t))) : null,
+    f.text ? h('p', { class: 'fb-body' }, f.text) : null,
+    h('div', { class: 'fb-meta' }, [c.version, c.page ? `在「${c.page}」写的` : ''].filter(Boolean).join('　')));
+  if (!queued) {
+    card.append(btn(f.done ? '改回没处理' : [icon('check'), '标成处理好了'], async () => {
+      try { await sync.markFeedback(f.id, !f.done); toast(f.done ? '已改回没处理' : '已标成处理好了'); route(); } catch (e) { showError(e); }
+    }, 'plain'));
+  }
+  return card;
+}
+
+async function pageFeedback(show) {
+  const picked = new Set();
+  const ta = h('textarea', { class: 'big-input fb-text', maxlength: '1000', placeholder: '哪里不好用？想改什么？' });
+  const chips = h('div', { class: 'chips' }, FEEDBACK_TAGS.map((t) => {
+    const b = btn(t, () => { picked.has(t) ? picked.delete(t) : picked.add(t); b.classList.toggle('on', picked.has(t)); }, 'chip');
+    return b;
+  }));
+  let sending = false;
+  const send = async () => {
+    const text = ta.value.trim();
+    if (!text && !picked.size) return alertDialog('请点一个上面的按钮，或写几个字。');
+    if (sending) return;
+    sending = true;
+    try {
+      const r = await sync.sendFeedback({
+        id: crypto.randomUUID(), text, tags: [...picked],
+        context: { version: `第 ${APP_VERSION} 版`, page: pageName(prevHash), device: navigator.userAgent.slice(0, 200), writtenAt: Date.now() },
+      });
+      await alertDialog(r === 'sent' ? '已经送出了，谢谢！' : '现在没网，先存在手机里，有网会自动送出。', { title: '收到了' });
+      route();
+    } catch (e) {
+      sending = false;
+      showError(e);
+    }
+  };
+  const listBox = h('div', { class: 'stack' }, h('div', { class: 'spinner' }));
+  show(
+    topBar('意见箱', () => go(prevHash && prevHash !== '#/feedback' ? prevHash : '#/home')),
+    h('section', { class: 'card stack' },
+      h('h2', { class: 'sec' }, '哪里不好用？'),
+      h('p', null, '点下面的，或写几个字都可以。不会打字的话，可以按键盘上的麦克风说话。'),
+      chips, ta,
+      btn([icon('check'), '送出'], send, 'primary big')),
+    h('h2', { class: 'sec' }, '以前写的'),
+    listBox);
+  const queued = await sync.feedbackOutbox();
+  try {
+    const { items } = await sync.listFeedback();
+    const rest = items.filter((f) => !queued.some((q) => q.id === f.id));
+    const cards = [...queued.map((f) => feedbackCard(f, { queued: true })), ...rest.map((f) => feedbackCard(f))];
+    listBox.replaceChildren(...(cards.length ? cards : [h('p', { class: 'big-text' }, '还没有意见。')]));
+  } catch {
+    listBox.replaceChildren(...queued.map((f) => feedbackCard(f, { queued: true })), h('div', { class: 'hint' }, '要连上网才看得到以前的意见。'));
+  }
 }
 
 // ═════════ 同步冲突 ═════════

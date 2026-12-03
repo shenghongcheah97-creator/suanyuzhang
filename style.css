@@ -351,3 +351,14 @@ small { font-size: .6em; font-weight: 700; }
 .sw-text span { font-size: 20px; font-weight: 600; color: var(--ink-2); }
 .switch { flex: none; min-width: 76px; padding: 6px 14px; border-radius: 999px; font-size: 22px; font-weight: 900; text-align: center; background: var(--chip); color: var(--ink-2); }
 .switch.on { background: var(--brand); color: #fff; }
+
+/* ───── 意见箱 ───── */
+.chips { display: flex; flex-wrap: wrap; gap: 10px; }
+.btn.chip { width: auto; min-height: 64px; padding: 8px 20px; border-radius: 999px; font-size: 24px; }
+.btn.chip.on { background: var(--brand); border-color: var(--brand); color: #fff; }
+.fb-text { min-height: 170px; resize: vertical; line-height: 1.45; }
+.fb-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; font-size: 22px; font-weight: 800; }
+.card .fb-body { font-size: 24px; color: var(--ink); white-space: pre-wrap; word-break: break-word; }
+.fb-meta { font-size: 20px; font-weight: 600; color: var(--ink-2); }
+.fb-card.done { opacity: .8; }
+.btn.home-link { margin-top: 16px; font-size: 22px; background: var(--glass); }
