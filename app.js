@@ -26,7 +26,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 14; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 15; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -448,7 +448,7 @@ async function pageHome(show) {
         }, h('span', { class: 'dot ' + dot }), label))),
     queue.length ? btn([icon('camera'), `还有 ${queue.length} 张照片没核对`, icon('next')], () => go('#/batch'), 'queue-btn') : null,
     ro ? h('div', { class: 'hint' }, '只读模式：只能看，不能改') : null,
-    isRestTime() ? h('div', { class: 'rest-note' }, '很晚了，不要工作了，早点休息吧') : null,
+    isRestTime() ? h('div', { class: 'rest-note' }, icon('moon'), '很晚了，不要工作了，早点休息吧') : null,
     h('button', { type: 'button', class: 'summary-card', onclick: () => { state.recBoat = null; state.recMonth = monthOf(today); go('#/records'); } },
       h('div', { class: 'sum-label' }, `今天 ${todays.length} 张单`),
       h('div', { class: 'sum-big' }, h('small', null, 'RM '), formatRM(todays.reduce((s, r) => s + r.totalCents, 0))),

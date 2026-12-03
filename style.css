@@ -341,6 +341,7 @@ small { font-size: .6em; font-weight: 700; }
 .greet .icon { width: 26px; height: 26px; color: #d99a00; }
 [data-theme="night"] .greet .icon { color: #f6e4a6; }
 .rest-note { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; padding: 14px 16px; border-radius: var(--r); background: var(--surface); box-shadow: var(--shadow); font-size: 22px; font-weight: 800; color: var(--ink); }
+.rest-note .icon { width: 34px; height: 34px; flex: none; color: #f6e4a6; }
 .rest-moon { width: 104px; height: 104px; margin: 4px auto 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 35% 30%, #22375a, #0b1730); color: #f6e4a6; box-shadow: 0 0 0 8px rgba(246, 228, 166, .12); }
 .rest-moon .icon { width: 58px; height: 58px; stroke-width: 2; }
 
