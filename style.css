@@ -363,3 +363,14 @@ small { font-size: .6em; font-weight: 700; }
 .fb-card.done { opacity: .8; }
 .btn.home-link { margin-top: 16px; font-size: 22px; background: var(--glass); }
 .fb-from { font-size: 22px; font-weight: 800; color: var(--brand-text); }
+
+/* ───── 使用教程 ───── */
+.tut { min-height: 100%; justify-content: center; text-align: center; padding: 12px 4px; }
+.tut-step { font-size: 22px; font-weight: 800; color: var(--ink-2); }
+.tut-icon { width: 140px; height: 140px; margin: 12px auto; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--brand-soft); color: var(--brand-text); }
+.tut-icon .icon { width: 76px; height: 76px; stroke-width: 2; }
+.tut-title { font-size: 34px; font-weight: 900; }
+.tut-text { font-size: 26px; line-height: 1.55; color: var(--ink); min-height: 160px; }
+.tut-dots { display: flex; justify-content: center; gap: 10px; margin: 8px 0; }
+.tut-dots span { width: 12px; height: 12px; border-radius: 50%; background: var(--chip-2); }
+.tut-dots span.on { width: 32px; border-radius: 999px; background: var(--brand); }

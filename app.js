@@ -26,7 +26,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 16; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 17; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -322,6 +322,34 @@ async function setUpAccount(fresh) {
   if (c.receipts) await alertDialog(`这个帐号有 ${c.receipts} 张单、${photos} 张照片，都拿回来了。`, { title: '好了' });
   startRouter();
   go('#/home');
+  if (!(await db.getMeta('tutorialDone'))) showTutorial(); // 第一次用：看一下怎么用
+}
+
+// ═════════ 使用教程（4 页，第一次登录后跳出；设定页可以再看）═════════
+const TUTORIAL = [
+  ['plus', '开一张单', '主页按「开新单」→ 选渔船 → 拍照或手动输入 → 对一对纸单 → 保存。'],
+  ['receipt', '价钱会自己记住', '同一艘船、同一条鱼，上次填的单价下次自动带出来。红色的格子要点开填。'],
+  ['calendar', '看记录和月结', '「看记录」看每一张单；「月结」看这个月一共多少钱，可以复制发给别人。'],
+  ['pencil', '不好用就说', '主页最下面「哪里不好用？写下来」，写了我们就会看到。'],
+];
+function showTutorial() {
+  let i = 0;
+  const box = h('div', { class: 'tut stack' });
+  const finish = () => { db.setMeta('tutorialDone', 1).catch(() => {}); close(); };
+  const paint = () => {
+    const [ic, title, text] = TUTORIAL[i];
+    const last = i === TUTORIAL.length - 1;
+    box.replaceChildren(
+      h('div', { class: 'tut-step' }, `怎么用（${i + 1} / ${TUTORIAL.length}）`),
+      h('div', { class: 'tut-icon' }, icon(ic)),
+      h('h2', { class: 'tut-title' }, title),
+      h('p', { class: 'tut-text' }, text),
+      h('div', { class: 'tut-dots' }, TUTORIAL.map((_, k) => h('span', { class: k === i ? 'on' : '' }))),
+      btn(last ? [icon('check'), '开始用'] : ['下一步', icon('next')], () => { if (last) finish(); else { i++; paint(); } }, 'primary big'),
+      i > 0 ? btn([icon('back'), '上一步'], () => { i--; paint(); }, 'plain') : btn('跳过', finish, 'plain'));
+  };
+  const close = openLayer([box], { full: true, keep: true });
+  paint();
 }
 
 // 再登录一次确认是本人（关闭只读模式、忘记应用锁密码时用）：Google 或手机号/用户名都可以
@@ -1414,6 +1442,7 @@ async function pageSettings(show) {
         btn('导出', () => shareOrDownload(new Blob([b.json], { type: 'application/json' }), `算鱼账自动备份-${todayStr(new Date(b.createdAt))}.json`), 'small-btn')))
         : h('p', null, '还没有自动备份')),
     btn([icon('pencil'), '意见箱'], () => go('#/feedback'), 'plain'),
+    btn([icon('receipt'), '使用教程'], showTutorial, 'plain'),
     h('p', { class: 'version' }, `算鱼账　第 ${APP_VERSION} 版`));
 }
 
