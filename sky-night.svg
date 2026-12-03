@@ -3,7 +3,7 @@
 <defs>
 <radialGradient id="mglow"><stop offset="0" stop-color="#f6e4a6" stop-opacity=".45"/><stop offset=".5" stop-color="#f6e4a6" stop-opacity=".12"/><stop offset="1" stop-color="#f6e4a6" stop-opacity="0"/></radialGradient>
 <radialGradient id="mface" cx="35%" cy="40%" r="70%"><stop offset="0" stop-color="#fff6d0"/><stop offset="1" stop-color="#f1d98a"/></radialGradient>
-<mask id="cut"><rect width="400" height="300" fill="#fff"/><circle cx="277" cy="55" r="27" fill="#000"/></mask>
+<mask id="cut"><rect width="400" height="300" fill="#fff"/><circle cx="349" cy="55" r="27" fill="#000"/></mask>
 <linearGradient id="trail" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/></linearGradient>
 </defs>
 <style>
@@ -15,10 +15,10 @@
 @keyframes glow{from{opacity:.75}to{opacity:1}}
 @media (prefers-reduced-motion: reduce){*{animation:none!important}}
 </style>
-<circle class="moon" cx="262" cy="66" r="96" fill="url(#mglow)"/>
+<circle class="moon" cx="334" cy="66" r="96" fill="url(#mglow)"/>
 <g mask="url(#cut)">
-<circle cx="262" cy="66" r="31" fill="url(#mface)"/>
-<g fill="#e3c873" opacity=".55"><circle cx="248" cy="72" r="4.5"/><circle cx="257" cy="85" r="3"/><circle cx="242" cy="58" r="2.5"/><circle cx="266" cy="74" r="2"/></g>
+<circle cx="334" cy="66" r="31" fill="url(#mface)"/>
+<g fill="#e3c873" opacity=".55"><circle cx="320" cy="72" r="4.5"/><circle cx="329" cy="85" r="3"/><circle cx="314" cy="58" r="2.5"/><circle cx="338" cy="74" r="2"/></g>
 </g>
 <g fill="#fff" opacity=".85"><circle cx="18" cy="88" r="1.4"/><circle cx="64" cy="22" r="1.1"/><circle cx="98" cy="58" r="1.5"/><circle cx="150" cy="30" r="1.2"/><circle cx="176" cy="132" r="1.3"/><circle cx="232" cy="92" r="1.1"/><circle cx="290" cy="26" r="1.4"/><circle cx="384" cy="40" r="1.2"/><circle cx="352" cy="220" r="1.1"/><circle cx="30" cy="230" r="1.2"/><circle cx="128" cy="250" r="1"/><circle cx="220" cy="262" r="1.1"/><circle cx="300" cy="240" r="1"/><circle cx="388" cy="112" r="1.3"/><circle cx="12" cy="150" r="1"/><circle cx="246" cy="196" r="1.2"/></g>
 <path class="tw" style="animation-delay:0s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(40 40) scale(1.1)"/><path class="tw" style="animation-delay:1.2s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(120 98) scale(0.8)"/><path class="tw" style="animation-delay:2.1s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(205 34) scale(1)"/><path class="tw" style="animation-delay:0.6s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(258 150) scale(0.7)"/><path class="tw" style="animation-delay:1.7s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(366 168) scale(0.9)"/><path class="tw" style="animation-delay:2.6s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(84 176) scale(0.6)"/><path class="tw" style="animation-delay:0.3s" d="M0-7L1.6-1.6L7 0L1.6 1.6L0 7L-1.6 1.6L-7 0L-1.6-1.6Z" transform="translate(170 210) scale(0.7)"/>

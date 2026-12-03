@@ -89,9 +89,9 @@ body.noscroll { overflow: hidden; }
    固定在最底层，不挡按钮；卡片都是实心的，字不会印在图上 */
 body::after {
   content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
-  background: url(sky-day.svg) right -130px top / auto 300px no-repeat, url(sea-day.svg) left bottom / auto 110px repeat-x;
+  background: url(sky-day.svg) right -60px top / auto 300px no-repeat, url(sea-day.svg) left bottom / auto 110px repeat-x;
 }
-[data-theme="night"] body::after { background: url(sky-night.svg) right -130px top / auto 300px no-repeat, url(sea-night.svg) left bottom / auto 110px repeat-x; }
+[data-theme="night"] body::after { background: url(sky-night.svg) right -60px top / auto 300px no-repeat, url(sea-night.svg) left bottom / auto 110px repeat-x; }
 /* 只有主页把太阳 / 月亮放在中间；别的页面挪到右上角，不挡标题 */
 body.at-home::after { background-position: right top, left bottom; }
 #app { max-width: 640px; margin: 0 auto; padding: calc(12px + env(safe-area-inset-top)) 16px calc(130px + env(safe-area-inset-bottom)); }
@@ -160,9 +160,9 @@ small { font-size: .6em; font-weight: 700; }
 .home-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 6px 0 18px; }
 .app-name { font-size: 34px; font-weight: 900; letter-spacing: 2px; color: var(--brand-text); }
 .home-date { font-size: 22px; font-weight: 700; color: var(--ink-2); }
-.status { display: flex; align-items: center; gap: 10px; min-height: 64px; padding: 8px 18px; font: inherit; font-size: 22px; font-weight: 800; background: var(--surface); color: var(--ink); border: 0; border-radius: 999px; box-shadow: var(--shadow); white-space: nowrap; }
+.status { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; margin: 0 0 -8px -4px; padding: 4px; font: inherit; font-size: 20px; font-weight: 700; background: none; color: var(--ink-2); border: 0; border-radius: 10px; white-space: nowrap; }
 .status:active { background: var(--brand-soft); }
-.dot { width: 18px; height: 18px; border-radius: 50%; flex: none; }
+.dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
 .dot.green { background: #1fae68; box-shadow: 0 0 0 4px rgba(31, 174, 104, .25); }
 .dot.yellow { background: var(--amber); box-shadow: 0 0 0 4px var(--amber-soft); }
 .dot.grey { background: #7d8c85; box-shadow: 0 0 0 4px rgba(125, 140, 133, .25); }
@@ -341,7 +341,6 @@ small { font-size: .6em; font-weight: 700; }
 .greet .icon { width: 26px; height: 26px; color: #d99a00; }
 [data-theme="night"] .greet .icon { color: #f6e4a6; }
 .rest-note { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; padding: 14px 16px; border-radius: var(--r); background: var(--surface); box-shadow: var(--shadow); font-size: 22px; font-weight: 800; color: var(--ink); }
-.rest-note .icon { width: 34px; height: 34px; flex: none; color: #f6e4a6; }
 .rest-moon { width: 104px; height: 104px; margin: 4px auto 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 35% 30%, #22375a, #0b1730); color: #f6e4a6; box-shadow: 0 0 0 8px rgba(246, 228, 166, .12); }
 .rest-moon .icon { width: 58px; height: 58px; stroke-width: 2; }
 
