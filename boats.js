@@ -52,6 +52,23 @@ export async function renameBoat(id, name) {
   });
 }
 
+// 船号：单上手写的船名或号码（例如 5000），拍照时用来自动认出是哪艘船
+export const setBoatCode = (id, code) => db.updateRow('boats', id, (b) => { b.code = String(code ?? '').trim().slice(0, 20); });
+const boatKey = (s) => String(s ?? '').replace(/\s+/g, '').toLowerCase();
+// 单上写的船名/船号 → 哪艘船（船名或船号一模一样才算，不猜）
+export function findBoatByText(list, text) {
+  const k = boatKey(text);
+  if (!k) return null;
+  const hits = list.filter((b) => boatKey(b.code) === k || boatKey(b.name) === k);
+  return hits.length === 1 ? hits[0] : null;
+}
+export const boatMatchesText = (b, text) => !!text && (boatKey(b.code) === boatKey(text) || boatKey(b.name) === boatKey(text));
+
+// 以前的示范渔船带了没意义的船号「A」：清掉，免得挡住拍照认船号
+export async function clearDemoCode() {
+  for (const b of await listBoats(true)) if (b.code === 'A' && b.note === '示范渔船，可以改名') await setBoatCode(b.id, '');
+}
+
 export const setBoatActive = (id, active) => db.updateRow('boats', id, (b) => { if (b.active === active) return false; b.active = active; });
 
 // 按 ▲▼ 调顺序：交换后整列重新编号 1、2、3…
@@ -209,7 +226,7 @@ export async function rebuildAllItemStats(t) {
 export async function seedDemo() {
   return db.tx(['boats', 'items'], 'readwrite', async (t) => {
     if ((await db.getAll(t, 'boats')).length) return null; // 已经有船就不再放
-    const boat = db.newRow({ id: uuid(), name: '渔船 A', code: 'A', note: '示范渔船，可以改名', sortOrder: 1, active: 1 });
+    const boat = db.newRow({ id: uuid(), name: '渔船 A', code: '', note: '示范渔船，可以改名', sortOrder: 1, active: 1 });
     await db.putRow(t, 'boats', boat);
     for (let i = 0; i < SEED_ITEMS.length; i++) {
       await db.putRow(t, 'items', db.newRow({ id: uuid(), boatId: boat.id, name: SEED_ITEMS[i], aliases: [], canonicalName: null, sortOrder: i + 1, active: 1 }));

@@ -52,11 +52,13 @@ export const clearDraft = () => db.delMeta('draft');
 export function lineState(l) {
   if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
   if (l.checked || !l.confidence) return '';
-  if (l.priceFromPhoto || priceDiffers(l)) return 'red'; // 单价是照片上读的 / 单上的价跟以前的不一样
+  if (l.priceFromPhoto || priceDiffers(l) || partsDiffer(l)) return 'red'; // 单价是照片上读的 / 单上的价跟以前的不一样 / 篮子重量对不上
   return l.confidence === 'low' ? 'red' : l.confidence === 'medium' ? 'yellow' : '';
 }
 export const priceDiffers = (l) => l.photoPriceCents != null && l.photoPriceCents !== l.priceCents;
-const needsCheck = (l) => (l.confidence === 'low' || l.priceFromPhoto || priceDiffers(l)) && !l.checked;
+// 单上分开写的篮子重量（61-30）加起来跟数量不一样：多半是数量读错了
+export const partsDiffer = (l) => l.partsMilli != null && l.qtyMilli != null && l.partsMilli !== l.qtyMilli;
+const needsCheck = (l) => (l.confidence === 'low' || l.priceFromPhoto || priceDiffers(l) || partsDiffer(l)) && !l.checked;
 
 // 保存前检查；返回白话中文错误列表（空 = 可以保存）
 export function validateDraft(d) {

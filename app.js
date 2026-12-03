@@ -26,7 +26,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 17; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 18; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -85,6 +85,7 @@ function startRouter() {
     routerStarted = true;
     sync.startAutoSync();
     sync.refreshPush().catch(() => {}); // 推送地址换了就重新登记
+    boats.clearDemoCode().catch(() => {});
     ocr.resumeQueue(onQueueChange);
   }
   if (!location.hash || location.hash === '#') location.hash = '#/home';
@@ -571,8 +572,13 @@ async function runOcr(b, file) {
     const img = await ocr.compressImage(file);
     photoId = await ocr.savePhoto(img);
     const items = await boats.listItems(b.id);
-    const lines = await ocr.recognize(img.blob, items);
-    await receipts.saveDraft(await ocr.toDraft(b, photoId, lines));
+    const { lines, meta } = await ocr.recognize(img.blob, items);
+    const draft = await ocr.toDraft(b, photoId, lines, meta);
+    if (meta.boat && !boats.boatMatchesText(b, meta.boat)) {
+      if (!b.code) await boats.setBoatCode(b.id, meta.boat).catch(() => {});
+      else draft.boatOnSlip = meta.boat;
+    }
+    await receipts.saveDraft(draft);
     close();
     go('#/edit');
   } catch (e) {
@@ -613,12 +619,30 @@ async function pageBatch(show) {
     }
     const list = await boats.listBoats(false);
     const last = state.settings?.lastBoatId;
-    const boatId = await chooseDialog({ title: '这张单是哪艘船的？', options: list.map((b) => ({ label: b.name, value: b.id, mark: b.id === last })) });
-    if (!boatId) return;
-    const b = list.find((x) => x.id === boatId);
+    const meta = q.raw ? ocr.slipMeta(q.raw) : {};
+    let b = meta.boat ? boats.findBoatByText(list, meta.boat) : null;
+    if (b) toast(`单上写「${meta.boat}」→ ${b.name}`);
+    else {
+      const NEW = '\u0000new';
+      const options = list.map((x) => ({ label: x.name, value: x.id, mark: !meta.boat && x.id === last }));
+      if (meta.boat) options.unshift({ label: `＋ 新增船「${meta.boat}」`, value: NEW, mark: true });
+      const boatId = await chooseDialog({ title: meta.boat ? `单上写「${meta.boat}」，是哪艘船？` : '这张单是哪艘船的？', options });
+      if (!boatId) return;
+      try {
+        if (boatId === NEW) {
+          b = await boats.addBoat(meta.boat);
+          await boats.setBoatCode(b.id, meta.boat);
+          b = await boats.getBoat(b.id);
+        } else {
+          b = list.find((x) => x.id === boatId);
+          // 记住：下次单上写这个就直接认出这艘船
+          if (meta.boat && !boats.boatMatchesText(b, meta.boat)) { await boats.setBoatCode(b.id, meta.boat); toast(`记住了：单上写「${meta.boat}」就是 ${b.name}`); }
+        }
+      } catch (e) { return showError(e); }
+    }
     let d;
     try {
-      d = await ocr.toDraft(b, q.photoId, ocr.validateOcr(q.raw, await boats.listItems(b.id)));
+      d = await ocr.toDraft(b, q.photoId, ocr.validateOcr(q.raw, await boats.listItems(b.id)), ocr.slipMeta(q.raw));
     } catch {
       d = await receipts.newDraft(b, 'manual', q.photoId); // 认出来的东西不能用，就手动对着照片输入
     }
@@ -772,6 +796,8 @@ async function pageEdit(show) {
     thumbUrl ? h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(thumbUrl) },
       h('img', { src: thumbUrl, class: 'thumb', alt: '单据照片' }), h('div', null, '点照片看大图')) : null,
     isPhoto ? h('div', { class: 'hint' }, '请对着照片一行一行看。红色的一定要点开处理。') : null,
+    d.boatOnSlip ? h('div', { class: 'hint red' }, `单上写的船是「${d.boatOnSlip}」，你选的是「${d.boatName}」，请对一下。`) : null,
+    d.dateFromPhoto || d.noFromPhoto ? h('div', { class: 'hint' }, `${[d.dateFromPhoto ? '日期' : '', d.noFromPhoto ? '单号' : ''].filter(Boolean).join('和')}是从单上读的，请对一下。`) : null,
     // 拍照单先看识别出来的行，漏了的再从下面加
     isPhoto ? [linesTitle, linesBox, h('h2', { class: 'sec' }, '漏了的鱼，点这里加一行'), grid]
       : [h('h2', { class: 'sec' }, '点鱼名加一行'), grid, linesTitle, linesBox],
@@ -787,6 +813,7 @@ async function pageEdit(show) {
 // 输入一行：大字鱼名、数量、单价（自动带价）、实时金额、大数字键盘
 // 红行写清楚为什么要核对
 function redReason(l) {
+  if (!l.checked && receipts.partsDiffer(l)) return `单上分开写的 ${l.parts.join('+')} = ${formatQty(l.partsMilli)}，数量却是 ${formatQty(l.qtyMilli)}，请点开核对`;
   if (!l.checked && l.priceCents && receipts.priceDiffers(l)) return `单上写 RM ${formatRM(l.photoPriceCents)}，以前是 RM ${formatRM(l.priceCents)}，请点开核对`;
   if (!l.checked && l.priceCents && l.priceFromPhoto) return '单价是照片上读的，请点开核对';
   return '请点开核对';
@@ -798,7 +825,7 @@ const priceOf = async (d, itemId) => (await prices.getPriceAsOf(d.boatId, itemId
 // 拍照单还可以一键把图上的写法建成新鱼名（例如分等级的「各里②」）
 async function chooseItem(boatId, rawText) {
   const items = await boats.listItems(boatId, { byUsage: true });
-  const newName = String(rawText ?? '').replace(/[（(]\s*\d+\s*只\s*[)）]/g, '').trim(); // 「(6只)」是只数，不是鱼名
+  const newName = ocr.cleanFishName(String(rawText ?? '').replace(/[（(]\s*\d+\s*只\s*[)）]/g, '')); // 「(6只)」是只数、「61-30」是篮子重量、「(什)」是分类，都不是鱼名
   const NEW = '\u0000new';
   const options = items.map((i) => ({ label: i.name, value: i.id }));
   if (newName && !items.some((i) => i.name === newName)) options.unshift({ label: `＋ 新增「${newName}」`, value: NEW, mark: true });
@@ -851,7 +878,12 @@ function lineEditor(d, item, ref, existing, idx, onDone) {
         if (!it) return;
         item = it;
         ref = await priceOf(d, it.id);
-        if (!priceTyped) { f.price.str = ref != null ? formatRM(ref) : ''; f.price.fresh = ref != null; }
+        // 换了鱼名：单价用单上写的（那才是这张单的价钱）；单上没读到才用这条鱼以前的价
+        if (!priceTyped) {
+          const pp = existing.photoPriceCents ?? ref;
+          f.price.str = pp != null ? formatRM(pp) : '';
+          f.price.fresh = pp != null;
+        }
         paint();
       }, 'le-name-btn'),
       existing.rawText ? h('div', { class: 'line-raw', style: 'text-align:center' }, `图上写：${existing.rawText}`) : null)
@@ -886,6 +918,11 @@ function lineEditor(d, item, ref, existing, idx, onDone) {
     if (photoP != null && p !== photoP) {
       hints.push(h('div', { class: 'hint stack' }, `单上好像写 RM ${formatRM(photoP)}，请对一下照片`,
         btn(`用单上的价 RM ${formatRM(photoP)}`, () => { f.price.str = formatRM(photoP); f.price.fresh = true; priceTyped = true; paint(); }, 'plain')));
+    }
+    const partsM = existing?.partsMilli;
+    if (partsM && q !== partsM) {
+      hints.push(h('div', { class: 'hint stack' }, `单上分开写的 ${existing.parts.join('+')} 加起来是 ${formatQty(partsM)} 公斤`,
+        btn(`用加起来的 ${formatQty(partsM)}`, () => { f.qty.str = formatQty(partsM); f.qty.fresh = true; paint(); }, 'plain')));
     }
     if (p && ref != null && priceJump(p, ref)) hints.push(h('div', { class: 'hint' }, `上次是 RM ${formatRM(ref)}，确定吗？`));
     if (q && p && amt <= 0) hints.push(h('div', { class: 'hint red' }, '金额是 0，请检查数量和单价'));
@@ -1171,6 +1208,13 @@ async function pageBoat(show, id) {
           try { await boats.renameBoat(id, name); toast('已改名'); route(); } catch (e) { showError(e); }
         }, 'plain'),
         btn(b.active ? '停用这艘船' : '重新启用', toggleActive, b.active ? 'danger-outline' : 'primary')),
+      section('船号',
+        h('p', null, `单上写的船名或号码（例如 5000），拍照时用来自动认出这艘船。现在：${b.code || '还没有'}`),
+        btn(b.code ? '改船号' : '设定船号', async () => {
+          const v = await textPrompt({ title: '单上写的船号', value: b.code || '', placeholder: '例如 5000', maxLength: 20, hint: '空着按确定 = 不用船号' });
+          if (v === null) return;
+          try { await boats.setBoatCode(id, v); toast('好了'); route(); } catch (e) { showError(e); }
+        }, 'plain')),
       h('h2', { class: 'sec' }, `鱼名（${items.length} 个）`),
       btn([icon('plus'), '新鱼名'], async () => {
         const name = await textPrompt({ title: '新鱼名叫什么？' });
