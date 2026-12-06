@@ -123,7 +123,7 @@ export async function addItem(boatId, name) {
     if (dup) throw new db.UserError(dup.name === name ? '这艘船已经有这个鱼名了' : `「${name}」已经是「${dup.name}」的另一种写法`);
     const live = all.filter((i) => !i.deleted);
     const row = db.newRow({
-      id: uuid(), boatId, name, aliases: [], canonicalName: null,
+      id: uuid(), boatId, name, aliases: [],
       sortOrder: Math.max(0, ...live.map((i) => i.sortOrder || 0)) + 1, active: 1,
     });
     await db.putRow(t, 'items', row);
@@ -146,7 +146,6 @@ export async function renameItem(id, name) {
 }
 
 export const setItemActive = (id, active) => db.updateRow('items', id, (i) => { if (i.active === active) return false; i.active = active; });
-export const setCanonicalName = (id, name) => db.updateRow('items', id, (i) => { i.canonicalName = String(name ?? '').trim() || null; });
 export const moveItem = async (boatId, id, dir) => move('items', await listItems(boatId, { includeInactive: true }), id, dir);
 
 // ───────── 别名 ─────────
@@ -235,7 +234,7 @@ export async function seedDemo() {
     const boat = db.newRow({ id: uuid(), name: '渔船 A', code: '', note: '示范渔船，可以改名', sortOrder: 1, active: 1 });
     await db.putRow(t, 'boats', boat);
     for (let i = 0; i < SEED_ITEMS.length; i++) {
-      await db.putRow(t, 'items', db.newRow({ id: uuid(), boatId: boat.id, name: SEED_ITEMS[i], aliases: [], canonicalName: null, sortOrder: i + 1, active: 1 }));
+      await db.putRow(t, 'items', db.newRow({ id: uuid(), boatId: boat.id, name: SEED_ITEMS[i], aliases: [], sortOrder: i + 1, active: 1 }));
     }
     return boat;
   });

@@ -7,7 +7,7 @@
 - 拍照识别：拍下手写单，自动认出鱼名、数量（Google Gemini）
 - 一次拍很多张单，再一张张核对；「连续拍」在 App 里开相机，按一下拍一张，拍完按「拍好了」（暗的话可以开灯）
 - 算好后像那张纸单一样的表格（颜色照单上的），点字就能改；也可以直接在照片的「银额」格子里看到算好的金额，照着抄
-- 船家已经在单上写了金额或总计，会自动对一下，不一样就标红
+- 船家已经在单上写了金额或总计，会自动对一下，不一样就标黄提醒
 - 看记录、月结（可复制成文字发到聊天里）
 - 登录：用 Google 帐号，或手机号 / 用户名 + 密码（不发短信）；换手机登录同一个帐号就拿回全部资料；照片存在你的 Google Drive
 - 没网也能用；同步失败绝不影响开单
@@ -64,9 +64,10 @@ cd "C:\Users\PC USER\OneDrive\Desktop\算鱼账"
 4. 打开桌面「算鱼账」文件夹，**只拖这些文件**进去：
 
    ```
-   index.html  style.css  app.js  ui.js  receipts.js  calc.js  db.js  boats.js
-   prices.js  zip.js  ocr.js  sync.js  sw.js  manifest.json
-   icon-192.png  icon-512.png  apple-touch-icon.png
+   index.html  privacy.html  style.css  app.js  ui.js  receipts.js  calc.js  db.js  boats.js
+   prices.js  zip.js  ocr.js  sync.js  sky.js  sw.js  manifest.json
+   icon-192.png  icon-512.png  apple-touch-icon.png  badge-96.png
+   sky-night.svg  boat-day.svg  boat-night.svg  bird.svg  cloud.svg  rain.svg  bolt.svg
    ```
 
    ⚠️ **绝对不要上传**：`.dev.vars`（里面有你的 Gemini key）、`测试照片` 文件夹、`.wrangler` 文件夹。
@@ -124,7 +125,7 @@ cd "C:\Users\PC USER\OneDrive\Desktop\算鱼账"
 - 每一行的鱼名、数量、单价
 - 单上印的单号（No.）和写的日期（例如 17/11）→ 自动填进单号和日期，开单页会提醒「是从单上读的，请对一下」
 - 单最上面写的船名或船号（例如 5000）→ 跟渔船的「船号」对上就自动选那艘船；对不上会问一次，选了就记住（渔船页可以改船号）
-- 鱼名前面的篮子重量（例如 61-30、下一行接着写的 59-53-52）→ 加起来跟数量核对，对不上那一行变红，有「用加起来的数」按钮
+- 鱼名前面的篮子重量（例如 61-30、下一行接着写的 59-53-52）→ 加起来跟数量核对，对不上那一行标黄提醒，有「用加起来的数」按钮
 - 「(什)」是分类记号，不当成鱼名；A目力、B目力、小利这种有等级或大小的鱼，清单里要有一模一样的名字才会配上，不会配到别的鱼
 - Google 太忙认不出时，「一次拍很多张」会自动再试，最多 3 次
 
@@ -370,10 +371,10 @@ npx.cmd wrangler secret put ADMIN_PASSWORD
 ## 7d. 拍照后的画面：纸单表格、照片上写金额
 
 - 认好之后直接到「核对一下」：一张跟纸单一样的表格（行、摘要、数量、价目、银额，上面有船、单号、日期）。表头和线的颜色照照片上的单自动取，每艘船记住；不喜欢可以在「渔船管理 → 那艘船 → 纸单颜色 → 换颜色」改。
-- 看错的字或数字，点一下就能改；红色的行下面会写为什么红（单价是照片上读的、篮子重量加起来对不上、单上写的金额不一样……）。
+- 看错的字或数字，点一下就能改；缺鱼名、数量或价目的行标红（一定要补），篮子重量加起来对不上或单上写的金额不一样标黄提醒。
 - 上面可以切换「表格 / 照片上」。「照片上」就是她拍的那张单，算好的金额直接写在每一行的银额格子里，总计写在总计格子里，照着抄最不会抄错行。格子位置是手机自己在照片上量的；量不到的单只有「表格」。
-- 保存后先显示「照片上」。抄好一行就点那行的金额，那行变灰（不会抄重、漏抄）。不要打勾的话：「设定 → 抄到纸单」关掉。
-- 船家已经在单上写了金额或总计：会读出来跟算的比，一样就不出声，不一样那行变红，保存前要她看过。
+- 保存后看单据先显示「照片上」。抄好一行就点那行的金额，那行变灰（不会抄重、漏抄）。不要打勾的话：「设定 → 抄到纸单」关掉。
+- 船家已经在单上写了金额或总计：会读出来跟算的比，一样就不出声，不一样就标黄提醒。
 
 ---
 
@@ -467,7 +468,7 @@ BRIDGE_SECRET=那串乱码（不测照片可以不填）
 | `ocr.js` | 拍照压缩、识别、一次拍很多张 |
 | `sync.js` | 登录（Google / 手机号或用户名）、云端同步 |
 | `zip.js` | 照片 ZIP 打包 |
-| `sky-*.svg` `sea-*.svg` | 白天 / 晚上的背景图 |
+| `sky.js` `sky-night.svg` `boat-*.svg` `bird.svg` `cloud.svg` `rain.svg` `bolt.svg` | 时段与天气背景图 |
 | `sw.js` `manifest.json` `icon-*.png` `apple-touch-icon.png` | 离线和加到主屏幕 |
 | `worker.js` `wrangler.toml` `schema.sql` | Cloudflare Worker 和 D1 |
 | `photo-bridge.gs` | Google Apps Script（照片进 Drive） |

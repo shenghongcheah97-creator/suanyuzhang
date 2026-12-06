@@ -285,11 +285,8 @@ small { font-size: .6em; font-weight: 700; }
 .tag.red { background: var(--red-soft); color: var(--red-text); box-shadow: inset 0 0 0 2px var(--red); }
 
 /* ───── 金额 ───── */
-.money, .total, .sum-big, .rec-amt, .rv-amt, .amount-live, .fval, .num-display, .key, .total-box { font-variant-numeric: tabular-nums; }
+.money, .total, .sum-big, .rec-amt, .amount-live, .fval, .num-display, .key { font-variant-numeric: tabular-nums; }
 .money { font-size: 32px; font-weight: 800; color: var(--brand-text); }
-.green { color: var(--brand-text); }
-.total-box { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; font-size: 44px; font-weight: 900; color: var(--brand-text); padding: 14px 18px; margin: 12px 0 16px; background: var(--brand-soft); border-radius: var(--r); }
-.tb-label { font-size: 26px; color: var(--brand-ink); }
 
 /* ───── 主页 ───── */
 .home-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin: 6px 0 18px; }
@@ -357,11 +354,7 @@ small { font-size: .6em; font-weight: 700; }
 .line-main:active { background: var(--brand-soft); }
 .line-name { font-size: 26px; font-weight: 800; }
 .line-calc { font-size: 22px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.line-main.yellow { background: var(--amber-soft); box-shadow: inset 0 0 0 3px var(--amber); }
-.line-main.red { background: var(--red-soft); box-shadow: inset 0 0 0 3px var(--red); }
 .line-raw { font-size: 22px; font-weight: 700; color: var(--ink-2); }
-.line-warn { font-size: 22px; font-weight: 800; color: var(--amber-ink); }
-.line-main.red .line-warn { color: var(--red-text); }
 .line-del { display: flex; align-items: center; justify-content: center; font: inherit; color: var(--red-text); background: var(--red-soft); border: 0; border-radius: var(--r-sm); min-height: 64px; }
 .line-del .icon { width: 30px; height: 30px; stroke-width: 2.6; }
 .line-del:active { filter: brightness(.92); }
@@ -399,16 +392,7 @@ small { font-size: .6em; font-weight: 700; }
 .num-display { font-size: 44px; font-weight: 900; text-align: center; background: var(--bg); border-radius: var(--r-sm); padding: 8px; min-height: 76px; }
 .pin-dots { font-size: 44px; letter-spacing: 18px; text-align: center; color: var(--brand-text); }
 
-/* ───── 单据显示 / 记录 ───── */
-.receipt-view { background: var(--surface); border-radius: var(--r); padding: 16px; box-shadow: var(--shadow); }
-.rv-head { display: flex; flex-direction: column; gap: 4px; font-size: 24px; color: var(--ink-2); padding-bottom: 12px; border-bottom: 2px dashed var(--line); }
-.rv-head b { color: var(--ink); }
-.rv-line { display: grid; grid-template-columns: 1fr auto; column-gap: 12px; align-items: baseline; padding: 12px 0; border-bottom: 1px solid var(--line); }
-.rv-name { font-size: 26px; font-weight: 800; }
-.rv-calc { grid-column: 1 / -1; font-size: 22px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.rv-amt { font-size: 28px; white-space: nowrap; }
-.receipt-view .total-box { margin-top: 14px; }
-
+/* ───── 记录 ───── */
 .rec { display: grid; grid-template-columns: 64px 1fr auto; align-items: center; gap: 14px; width: 100%; text-align: left; font: inherit; color: var(--ink); background: var(--surface); border: 0; border-radius: var(--r); padding: 12px 16px 12px 12px; box-shadow: var(--shadow); }
 .rec:active { background: var(--brand-soft); }
 .rec-date { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 64px; border-radius: 14px; background: var(--brand-soft); color: var(--brand-ink); line-height: 1.05; }
@@ -423,8 +407,6 @@ small { font-size: .6em; font-weight: 700; }
 .rec-top { display: flex; justify-content: space-between; gap: 8px; font-size: 24px; font-weight: 700; flex-wrap: wrap; }
 .footer-actions { margin-top: 28px; }
 .photo { width: 100%; border-radius: 12px; }
-.done-badge { width: 112px; height: 112px; margin: 28px auto 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: var(--brand); color: #fff; box-shadow: 0 10px 28px rgba(10, 94, 63, .3); }
-.done-badge .icon { width: 64px; height: 64px; stroke-width: 3; }
 
 /* ───── 管理页 ───── */
 .mgr-row { display: flex; gap: 10px; align-items: stretch; }
@@ -471,10 +453,7 @@ small { font-size: .6em; font-weight: 700; }
 .btn.side .icon { width: 34px; height: 34px; stroke-width: 2.6; }
 .login-logo { display: block; width: 96px; height: 96px; margin: 40px auto 0; border-radius: 24px; box-shadow: var(--shadow); }
 
-/* ───── 白天 / 晚上的问候、晚上休息提醒 ───── */
-.greet { display: flex; align-items: center; gap: 8px; font-size: 22px; font-weight: 800; color: var(--ink-2); }
-.greet .icon { width: 26px; height: 26px; color: #d99a00; }
-[data-theme="night"] .greet .icon { color: #f6e4a6; }
+/* ───── 晚上休息提醒 ───── */
 .rest-note { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; padding: 14px 16px; border-radius: var(--r); background: var(--surface); box-shadow: var(--shadow); font-size: 22px; font-weight: 800; color: var(--ink); }
 .rest-note .icon { width: 34px; height: 34px; flex: none; color: #f6e4a6; }
 .rest-moon { width: 104px; height: 104px; margin: 4px auto 0; border-radius: 50%; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 35% 30%, #22375a, #0b1730); color: #f6e4a6; box-shadow: 0 0 0 8px rgba(246, 228, 166, .12); }
@@ -546,10 +525,6 @@ video.photo-big { background: #000; max-height: 80vh; }
 .slip-swatch { display: grid; grid-template-columns: 2fr 1fr 1fr; border: 1.5px solid var(--slip-line); border-radius: 4px; overflow: hidden; }
 .slip-swatch span { background: var(--slip-hbg); color: var(--slip-htext); font-size: 18px; font-weight: 800; text-align: center; padding: 6px 0; border-left: 1.5px solid var(--slip-line); }
 .slip-swatch span:first-child { border-left: 0; }
-.saved-head { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 8px 0 10px; }
-.saved-head .title { margin: 0; font-size: 26px; }
-.done-badge.small { width: 52px; height: 52px; margin: 0; flex: none; }
-.done-badge.small .icon { width: 32px; height: 32px; }
 
 /* ───── 照片上直接写金额 ───── */
 .seg { display: grid; grid-template-columns: 1fr 1fr; gap: 0; background: var(--chip); border-radius: 999px; padding: 4px; }

@@ -41,7 +41,6 @@ export function weatherKind(code, rain) {
 }
 
 export const WEATHER_NAMES = { clear: '晴天', few: '晴时多云', cloudy: '阴天', drizzle: '小雨', rain: '下雨', heavy: '暴雨', storm: '打雷下雨' };
-export const PHASE_NAMES = { dawn: '日出', morning: '早上', noon: '中午', afternoon: '下午', evening: '傍晚', sunset: '日落', night: '晚上' };
 
 // 浏览器顶上那条的颜色（跟天空最上面一样）
 const BAR = { dawn: '#f6c3a6', morning: '#c4e3f8', noon: '#b4dbf6', afternoon: '#cde7f8', evening: '#f8d59a', sunset: '#f4a98a', night: '#08142b' };

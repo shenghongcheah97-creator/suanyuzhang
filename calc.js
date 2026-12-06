@@ -31,8 +31,6 @@ function parseBy(str, rule) {
 export const parseQty = (str) => parseBy(str, RULES.qty);
 // 单价字符串 → 分；不合法返回 null
 export const parseMoney = (str) => parseBy(str, RULES.price);
-// 单号字符串 → 整数
-export const parseInt10 = (str) => parseBy(str, RULES.int);
 
 // 大数字键盘按了一个键：返回新的输入字符串（不合法的按键直接忽略）
 // key: '0'~'9'、'.'、'back'（退一格）、'clear'（清空）

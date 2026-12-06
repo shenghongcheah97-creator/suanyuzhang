@@ -169,7 +169,7 @@ export async function feedbackFile(f) {
   const parts = [];
   for (let i = 0; i < f.parts; i++) {
     const { data } = await post('/feedback/part/get', { fileId: f.id, part: i }, 60000);
-    parts.push(await (await fetch(`data:${f.mime};base64,${data}`)).blob());
+    parts.push(base64ToAb(data));
   }
   return new Blob(parts, { type: f.mime });
 }
@@ -479,9 +479,11 @@ export async function restore(onStep) {
 
 // ───────── 自动同步 ─────────
 let autoStarted = false;
+let kickTimer = 0;
 export function startAutoSync() {
   if (autoStarted || !isConfigured()) return;
   autoStarted = true;
+  db.setOnWrite(() => { clearTimeout(kickTimer); kickTimer = setTimeout(syncNow, 1500); });
   syncNow();
   setInterval(() => { if (document.visibilityState === 'visible') syncNow(); }, 5 * 60000);
   window.addEventListener('online', () => syncNow());

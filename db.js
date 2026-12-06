@@ -10,7 +10,7 @@
 //       否则事务会自动提交，后面的写入会报错。非 IndexedDB 的准备工作一律在开事务之前做好。
 
 import { ZipWriter, readZip } from './zip.js';
-import { lineAmount, isDateStr } from './calc.js';
+import { lineAmount, isDateStr, todayStr } from './calc.js';
 
 const DB_VERSION = 1;
 let dbName = 'suanyuzhang';
@@ -130,11 +130,15 @@ export function newRow(fields) {
   return { ...fields, updatedAt: 0, deleted: 0, syncedAt: null, serverUpdatedAt: null, serverSeq: null, localRevision: 0 };
 }
 
+let onWrite = null;
+export const setOnWrite = (fn) => { onWrite = fn; };
+
 // 同步表写入一律走这里：标记待上传、本机版本 +1
 export function putRow(t, store, row) {
   row.updatedAt = stamp();
   row.syncedAt = null;
   row.localRevision = (row.localRevision || 0) + 1;
+  onWrite?.();
   return putRaw(t, store, row);
 }
 
@@ -160,12 +164,6 @@ export function markSynced(store, id, sentRevision, serverSeq, serverUpdatedAt) 
     await putRaw(t, store, row);
     return row.syncedAt !== null;
   });
-}
-
-// 从服务器拉回的行（阶段三用）：不算本机修改，不再推回去
-export function putFromServer(t, store, row) {
-  row.syncedAt = Date.now();
-  return putRaw(t, store, row);
 }
 
 // ───────── 设定 / 本机键值 ─────────
@@ -324,6 +322,7 @@ export async function importData(obj) {
       }
     }
   });
+  if (res.added || res.updated) onWrite?.();
   return res;
 }
 
@@ -378,7 +377,7 @@ export async function exportPhotosZip(month) {
     const p = await dbGet('photos', x.id); // 一张一张读，读完就交给 Blob
     if (!p || (x.orphan && p.receiptId)) continue;
     const taken = new Date(p.takenAt || Date.now());
-    const file = `${x.base || '未存单_' + taken.toISOString().slice(0, 10)}_${p.id}${extOf(p.mime)}`;
+    const file = `${x.base || '未存单_' + todayStr(taken)}_${p.id}${extOf(p.mime)}`;
     zip.add(file, new Uint8Array(p.data), x.when || taken);
     const { data, ...meta } = p;
     manifest.push({ ...meta, file });

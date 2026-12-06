@@ -55,7 +55,6 @@ export function lineState(l) {
   if (l.checked || !l.confidence) return '';
   return partsDiffer(l) || writtenDiffers(l) ? 'yellow' : '';
 }
-export const priceDiffers = (l) => l.photoPriceCents != null && l.photoPriceCents !== l.priceCents;
 // 单上分开写的篮子重量（61-30）加起来跟数量不一样：多半是数量读错了
 export const partsDiffer = (l) => l.partsMilli != null && l.qtyMilli != null && l.partsMilli !== l.qtyMilli;
 // 船家已经在单上写了金额，跟算出来的不一样（可能是谁算错了，或数量单价读错了）
