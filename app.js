@@ -21,13 +21,13 @@ import * as ocr from './ocr.js';
 const state = {
   settings: null,
   recBoat: null, recMonth: monthOf(todayStr()), // 看记录的筛选
-  monBoat: null, monMonth: monthOf(todayStr()), // 月结的选择
+  monBoat: null, monMonth: monthOf(todayStr()), monTab: 'receipts', // 月结的选择
 };
 const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 25; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 26; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -836,16 +836,28 @@ async function pageEdit(show) {
     linesBox.replaceChildren(...(d.lines.length ? d.lines.map(lineRow) : [h('p', { class: 'big-text' }, '点上面的鱼名开始加。')]));
   }
 
+  let editGroup = 'all';
   const plus = btn([icon('plus'), '新鱼名'], async () => {
     const name = await textPrompt({ title: '新鱼名叫什么？' });
     if (!name) return;
     try {
       const it = await boats.addItem(d.boatId, name);
-      grid.insertBefore(btn(it.name, () => openLineEditor(d, it, null, afterChange), 'tile'), plus);
+      items.push({ ...it, usageCount: 0, lastUsedAt: 0 });
+      editGroup = 'all';
+      paintGrid();
       openLineEditor(d, it, null, afterChange);
     } catch (e) { showError(e); }
   }, 'tile plus');
-  const grid = h('div', { class: 'grid3' }, items.map((it) => btn(it.name, () => openLineEditor(d, it, null, afterChange), 'tile')), plus);
+  const editChips = items.length > 9 ? h('div', { class: 'filter-chips' }) : null;
+  const grid = h('div', { class: 'grid3' });
+  const paintGrid = () => {
+    if (editChips) {
+      const groups = fishGroups(items);
+      editChips.replaceChildren(...groups.map((g) => btn(g.label, () => { editGroup = g.key; paintGrid(); }, 'fchip' + (editGroup === g.key ? ' on' : ''))));
+    }
+    grid.replaceChildren(...filterFish(items, editGroup, '').map((it) => btn(it.name, () => openLineEditor(d, it, null, afterChange), 'tile')), plus);
+  };
+  paintGrid();
 
   const discard = async () => {
     const ok = await confirmDialog({ title: '放弃这张单？', text: '已经加的鱼都会不见。', ok: '放弃', danger: true });
@@ -868,11 +880,11 @@ async function pageEdit(show) {
           go('#/home');
         }, 'back'),
         h('div', { class: 'boat-name' }, d.boatName), noBtn),
-      dateBar(d.date, (v) => { d.date = v; save(); }),
+      dateBar(d.date, async (v) => { d.date = v; if (await checkDatePrices(d)) paint(); save(); }),
       h('div', { class: 'total' }, h('span', { class: 'total-label' }, '总共'), h('span', { class: 'total-num' }, h('small', null, 'RM '), totalNum))),
     thumbUrl ? h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(thumbUrl) },
       h('img', { src: thumbUrl, class: 'thumb', alt: '单据照片' }), h('div', null, '点照片看大图')) : null,
-    h('h2', { class: 'sec' }, '点鱼名加一行'), grid, linesTitle, linesBox,
+    h('h2', { class: 'sec' }, '点鱼名加一行'), editChips, grid, linesTitle, linesBox,
     h('div', { style: 'margin-top:24px' }, btn('放弃这张单', discard, 'danger-outline')),
     h('div', { class: 'bottom-bar' }, btn('核对并保存', () => {
       const errs = receipts.validateDraft(d);
@@ -892,17 +904,109 @@ function redReason(l) {
 const lineCalc = (l) => `${l.qtyMilli ? formatQty(l.qtyMilli) : '？'} 公斤 × RM ${l.priceCents ? formatRM(l.priceCents) : '？'}`;
 const priceOf = async (d, itemId) => (await prices.getPriceAsOf(d.boatId, itemId, d.date))?.priceCents ?? null; // 单据日期当天有效的价格
 
-// 弹出这艘船的鱼名表让她选
+// 改了单据日期后：查一下新日期的历史价，跟现在填的不一样就提醒、可一键替换
+async function checkDatePrices(d) {
+  if (!d.lines.length) return false;
+  const diffs = [];
+  for (const l of d.lines) {
+    if (!l.itemId) continue;
+    const hist = await priceOf(d, l.itemId);
+    if (hist != null && hist !== l.priceCents) diffs.push({ line: l, hist });
+  }
+  if (!diffs.length) return false;
+  const preview = diffs.slice(0, 6).map(({ line, hist }) =>
+    `${line.itemName}：${line.priceCents ? 'RM ' + formatRM(line.priceCents) : '没填'} → RM ${formatRM(hist)}`);
+  if (diffs.length > 6) preview.push(`…共 ${diffs.length} 行`);
+  const ok = await confirmDialog({
+    title: `${formatDateCN(d.date)} 的价钱不一样`,
+    text: `${preview.join('\n')}\n\n要换成那天以前的价钱吗？`,
+    ok: '换成那天的价',
+    cancel: '保留现在的价',
+  });
+  if (!ok) return false;
+  for (const { line, hist } of diffs) {
+    line.priceCents = hist;
+    line.priceFromPhoto = false;
+    line.amountCents = line.qtyMilli ? lineAmount(line.qtyMilli, hist) : 0;
+  }
+  toast('已换成那天的价钱');
+  return true;
+}
+
+// 鱼名快速分组：自动挑出这艘船里出现 2 次以上的鱼名共用字（避开 大/中/小/仔 等修饰字）
+const SKIP_FISH_CH = new Set(['大', '中', '小', '仔', '鱼', '次', '头', '号', '什']);
+function fishGroups(items) {
+  const counts = new Map();
+  for (const it of items) {
+    for (const ch of new Set([...it.name])) {
+      if (!/[\u4e00-\u9fff]/.test(ch) || SKIP_FISH_CH.has(ch)) continue;
+      const set = counts.get(ch) || new Set();
+      set.add(it.id);
+      counts.set(ch, set);
+    }
+  }
+  const cands = [...counts.entries()].filter(([, s]) => s.size >= 2).sort((a, b) => b[1].size - a[1].size);
+  const picked = [];
+  for (const [ch, set] of cands) {
+    if (picked.some(([, s]) => [...set].every((id) => s.has(id)))) continue;
+    picked.push([ch, set]);
+    if (picked.length >= 8) break;
+  }
+  return [
+    { key: 'all', label: '全部' },
+    ...(items.some((i) => i.usageCount > 0) ? [{ key: 'used', label: '常用' }] : []),
+    ...picked.map(([ch]) => ({ key: 'ch:' + ch, label: ch })),
+  ];
+}
+function filterFish(items, group, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (q) return items.filter((i) => i.name.toLowerCase().includes(q) || (i.aliases || []).some((a) => a.text.toLowerCase().includes(q)));
+  if (group === 'used') return items.filter((i) => i.usageCount > 0);
+  if (group.startsWith('ch:')) return items.filter((i) => i.name.includes(group.slice(3)));
+  return items;
+}
+
+// 弹出这艘船的鱼名表让她选（带快速筛选和分组）
 // 拍照单还可以一键把图上的写法建成新鱼名（例如分等级的「各里②」）；allowDelete 时也能直接删掉这一行
 async function chooseItem(boatId, rawText, { allowDelete = false } = {}) {
   const items = await boats.listItems(boatId, { byUsage: true });
   const newName = ocr.cleanFishName(String(rawText ?? '').replace(/[（(]\s*\d+\s*只\s*[)）]/g, '')); // 「(6只)」是只数、「61-30」是篮子重量、「(什)」是分类，都不是鱼名
   const NEW = '\u0000new', WRITE = '\u0000write', DEL = '\u0000del';
-  const options = items.map((i) => ({ label: i.name, value: i.id }));
-  if (newName && !items.some((i) => i.name === newName)) options.unshift({ label: `＋ 新增「${newName}」`, value: NEW, mark: true });
-  options.push({ label: '✎ 自己写鱼名', value: WRITE }); // 怕认错字：自己打
-  if (allowDelete) options.push({ label: '🗑 删掉这一行', value: DEL });
-  const id = await chooseDialog({ title: rawText ? `图上写「${rawText}」，是哪条鱼？` : '是哪条鱼？', options });
+  const id = await new Promise((res) => {
+    let done = false;
+    let group = 'all';
+    const finish = (v) => { if (done) return; done = true; close(); res(v); };
+    const showFilter = items.length > 9;
+    const search = showFilter ? h('input', { type: 'search', class: 'big-input', placeholder: '找鱼名（打 1 个字就行）', autocomplete: 'off' }) : null;
+    const groups = showFilter ? fishGroups(items) : [];
+    const chipsBox = showFilter && groups.length > 1 ? h('div', { class: 'filter-chips' }) : null;
+    const grid = h('div', { class: items.length > 6 ? 'grid3' : 'stack' });
+    const paint = () => {
+      const q = search?.value || '';
+      if (chipsBox) {
+        chipsBox.replaceChildren(...groups.map((g) => btn(g.label, () => {
+          group = g.key;
+          if (search) search.value = '';
+          paint();
+        }, 'fchip' + (!q.trim() && group === g.key ? ' on' : ''))));
+      }
+      const shown = filterFish(items, group, q);
+      grid.className = shown.length > 6 || items.length > 6 ? 'grid3' : 'stack';
+      grid.replaceChildren(...(shown.length
+        ? shown.map((i) => btn(i.name, () => finish(i.id), 'plain' + (items.length > 6 ? ' tile' : '')))
+        : [h('p', { class: 'big-text', style: 'grid-column:1/-1' }, '没有叫这个名字的鱼')]));
+    };
+    search?.addEventListener('input', paint);
+    const close = openLayer([
+      h('h2', { class: 'dlg-title' }, rawText ? `图上写「${rawText}」，是哪条鱼？` : '是哪条鱼？'),
+      newName && !items.some((i) => i.name === newName) ? btn(`＋ 新增「${newName}」`, () => finish(NEW), 'primary') : null,
+      search, chipsBox, grid,
+      btn('✎ 自己写鱼名', () => finish(WRITE), 'plain'),
+      allowDelete ? btn([icon('trash'), '删掉这一行'], () => finish(DEL), 'danger-outline') : null,
+      btn('取消', () => finish(null), 'plain'),
+    ], { onClose: () => { if (!done) { done = true; res(null); } } });
+    paint();
+  });
   if (id === DEL) return 'delete';
   let name = newName;
   if (id === WRITE) {
@@ -1145,7 +1249,14 @@ async function slipView(rec, { draft = null, copyId = null, onChange = () => {},
   const headBtn = (cls, text, fn) => (draft ? h('button', { type: 'button', class: 'slip-field ' + cls, onclick: fn }, text) : h('span', { class: 'slip-field ' + cls }, text));
   const picker = h('input', { type: 'date', class: 'hidden-date', tabindex: '-1', 'aria-hidden': 'true' });
   picker.value = rec.date;
-  picker.addEventListener('change', () => { if (picker.value && draft) { draft.date = picker.value; draft.dateFromPhoto = false; onChange(); } });
+  picker.addEventListener('change', async () => {
+    if (picker.value && draft) {
+      draft.date = picker.value;
+      draft.dateFromPhoto = false;
+      await checkDatePrices(draft);
+      onChange();
+    }
+  });
   const head = h('div', { class: 'slip-head' },
     h('div', { class: 'slip-boat' }, h('span', { class: 'slip-lab' }, '船 '), h('span', { class: 'slip-field boat' }, boat?.code && boat.code !== rec.boatName ? `${rec.boatName}　${boat.code}` : rec.boatName)),
     h('div', { class: 'slip-right' },
@@ -1499,7 +1610,13 @@ async function pageBoats(show) {
       }, 'primary'),
       list.length ? null : h('p', { class: 'big-text' }, '还没有渔船。'),
       list.map((b, i) => h('div', { class: 'mgr-row' },
-        btn([icon('boat'), h('span', { class: 'grow' }, b.name), b.active ? null : h('span', { class: 'tag red' }, '已停用'), icon('next')], () => go('#/boat/' + b.id), 'mgr-name row'),
+        btn([
+          icon('boat'),
+          h('span', { class: 'grow mgr-info' },
+            h('span', { class: 'mgr-title' }, b.name),
+            b.active ? null : h('span', { class: 'tag red' }, '已停用')),
+          icon('next'),
+        ], () => go('#/boat/' + b.id), 'mgr-name row'),
         h('div', { class: 'updown' },
           h('button', { type: 'button', class: 'btn ud', 'aria-label': '往上', disabled: i === 0, onclick: () => move(b.id, -1) }, '▲'),
           h('button', { type: 'button', class: 'btn ud', 'aria-label': '往下', disabled: i === list.length - 1, onclick: () => move(b.id, 1) }, '▼'))))));
@@ -1522,6 +1639,21 @@ async function pageBoat(show, id) {
     }
     route();
   };
+  const delBoat = async () => {
+    const n = (await receipts.listReceipts()).filter((r) => r.boatId === id).length;
+    const text = n
+      ? `这艘船有 ${n} 张旧单。删掉船后旧单都还在（看记录 → 全部渔船 里还能看），以后不会再看到这艘船。`
+      : '这艘船还没有开过单，删掉后不会再出现。';
+    const ok = await confirmDialog({ title: `删除「${b.name}」？`, text, ok: '删除', danger: true });
+    if (!ok) return;
+    try {
+      await boats.deleteBoat(id);
+      const cur = await receipts.loadDraft();
+      if (cur?.boatId === id) await receipts.clearDraft();
+      undoBar(`已删除「${b.name}」`, async () => { await boats.restoreBoat(id); route(); });
+      go('#/boats');
+    } catch (e) { showError(e); }
+  };
   show(
     topBar(b.name, () => go('#/boats')),
     h('div', { class: 'stack' },
@@ -1533,6 +1665,7 @@ async function pageBoat(show, id) {
           try { await boats.renameBoat(id, name); toast('已改名'); route(); } catch (e) { showError(e); }
         }, 'plain'),
         btn(b.active ? '停用这艘船' : '重新启用', toggleActive, b.active ? 'danger-outline' : 'primary')),
+      btn([icon('trash'), '删除这艘船'], delBoat, 'danger-outline'),
       section('纸单颜色',
         h('p', null, b.slipStyle?.auto === 0 ? '你自己选的颜色。' : '拍照时会自动照单上的颜色。'),
         h('div', { class: 'slip-swatch', style: `--slip-hbg:${(b.slipStyle || ocr.DEFAULT_SLIP_STYLE).headerBg};--slip-htext:${(b.slipStyle || ocr.DEFAULT_SLIP_STYLE).headerText};--slip-line:${(b.slipStyle || ocr.DEFAULT_SLIP_STYLE).line}` },
@@ -1566,7 +1699,7 @@ async function pageBoat(show, id) {
         const pr = priceMap.get(it.id);
         return h('div', { class: 'mgr-row' },
           btn([
-            h('span', null, it.name, it.active ? null : h('span', { class: 'tag red', style: 'margin-left:8px' }, '已停用')),
+            h('span', { class: 'mgr-top' }, h('span', { class: 'mgr-title' }, it.name), it.active ? null : h('span', { class: 'tag red' }, '已停用')),
             h('span', { class: 'mgr-sub' }, pr ? `RM ${formatRM(pr.priceCents)}（${formatDateCN(pr.from)}起）` : '还没有价钱'),
           ], () => go('#/item/' + it.id), 'mgr-name'),
           h('div', { class: 'updown' },
@@ -1601,6 +1734,15 @@ async function pageItem(show, id) {
       route();
     } catch (e) { showError(e); }
   };
+  const delItem = async () => {
+    const ok = await confirmDialog({ title: `删除鱼名「${it.name}」？`, text: '删掉后开单时不会再出现，以前开过的单不受影响。', ok: '删除', danger: true });
+    if (!ok) return;
+    try {
+      await boats.deleteItem(id);
+      undoBar(`已删除「${it.name}」`, async () => { await boats.restoreItem(id); route(); });
+      go('#/boat/' + it.boatId);
+    } catch (e) { showError(e); }
+  };
   show(
     topBar(it.name, () => go('#/boat/' + it.boatId)),
     h('div', { class: 'stack' },
@@ -1613,6 +1755,7 @@ async function pageItem(show, id) {
           try { await boats.renameItem(id, name); toast('已改名'); route(); } catch (e) { showError(e); }
         }, 'plain'),
         btn(it.active ? '停用' : '重新启用', toggleActive, it.active ? 'danger-outline' : 'primary')),
+      btn([icon('trash'), '删除这个鱼名'], delItem, 'danger-outline'),
 
       section('这艘船的其他写法',
         h('p', null, '同一种鱼，这艘船单上可能写成别的名字。'),
@@ -1645,24 +1788,82 @@ async function pageMonthly(show) {
     .filter((r) => r.boatId === b.id && monthOf(r.date) === state.monMonth)
     .sort((x, y) => (x.date < y.date ? -1 : x.date > y.date ? 1 : (x.savedAt || 0) - (y.savedAt || 0)));
   const total = list.reduce((s, r) => s + r.totalCents, 0);
-  const text = [
-    `${b.name}　${formatMonthCN(state.monMonth)}`,
-    '──────────',
-    ...list.map((r) => `${formatDateCN(r.date)}　单号 ${r.no || '—'}　RM ${formatRM(r.totalCents)}`),
-    '──────────',
-    `共 ${list.length} 张单`,
-    `总共 RM ${formatRM(total)}`,
-  ].join('\n');
+  const byFish = new Map();
+  let totalQty = 0;
+  for (const r of list) {
+    for (const l of r.lines) {
+      const k = l.itemName || '未命名';
+      const cur = byFish.get(k) || { name: k, qtyMilli: 0, amountCents: 0 };
+      cur.qtyMilli += l.qtyMilli || 0;
+      cur.amountCents += l.amountCents || 0;
+      totalQty += l.qtyMilli || 0;
+      byFish.set(k, cur);
+    }
+  }
+  const fishStats = [...byFish.values()].sort((x, y) => y.amountCents - x.amountCents || y.qtyMilli - x.qtyMilli);
+  const settledAt = b.settled?.[state.monMonth] || null;
+  const toggleSettled = async () => {
+    const ok = await confirmDialog(settledAt
+      ? { title: '改回未结清？', text: `${b.name}　${formatMonthCN(state.monMonth)}`, ok: '改回未结清' }
+      : { title: '标成这个月已结清？', text: `${b.name}　${formatMonthCN(state.monMonth)}　RM ${formatRM(total)}`, ok: '已结清' });
+    if (!ok) return;
+    try {
+      await boats.setMonthSettled(b.id, state.monMonth, !settledAt);
+      toast(settledAt ? '已改回未结清' : '已标成结清');
+      route();
+    } catch (e) { showError(e); }
+  };
+  const settledLine = settledAt ? '（已结清）' : '';
+  const text = (state.monTab === 'fish'
+    ? [
+      `${b.name}　${formatMonthCN(state.monMonth)} 按鱼统计${settledLine}`,
+      '──────────',
+      ...fishStats.map((f) => `${f.name}　${formatQty(f.qtyMilli)} 公斤　RM ${formatRM(f.amountCents)}`),
+      '──────────',
+      `共 ${fishStats.length} 种鱼　${formatQty(totalQty)} 公斤`,
+      `总共 RM ${formatRM(total)}`,
+    ]
+    : [
+      `${b.name}　${formatMonthCN(state.monMonth)}${settledLine}`,
+      '──────────',
+      ...list.map((r) => `${formatDateCN(r.date)}　单号 ${r.no || '—'}　RM ${formatRM(r.totalCents)}`),
+      '──────────',
+      `共 ${list.length} 张单　${formatQty(totalQty)} 公斤`,
+      `总共 RM ${formatRM(total)}`,
+    ]).join('\n');
+  const monBoatOpts = boatList.map((x) => ({
+    label: x.name + (x.active ? '' : '（已停用）') + (x.settled?.[state.monMonth] ? ' ✓已结清' : ''),
+    value: x.id,
+  }));
+  const ro = readOnly();
   show(
     topBar('月结', () => go('#/home')),
     h('div', { class: 'stack' },
       btn([icon('boat'), h('span', { class: 'grow' }, `渔船：${b.name}`), icon('down')], async () => {
-        const v = await chooseDialog({ title: '哪艘船？', options: boatOptions(boatList, false) });
+        const v = await chooseDialog({ title: '哪艘船？', options: monBoatOpts });
         if (v) { state.monBoat = v; route(); }
       }, 'plain'),
       monthBar(state.monMonth, (v) => { state.monMonth = v; route(); }),
-      h('div', { class: 'summary-card flat' }, h('div', { class: 'sum-label' }, `这个月 ${list.length} 张单，总共`), h('div', { class: 'sum-big' }, h('small', null, 'RM '), formatRM(total))),
-      list.length ? list.map((r) => recordCard(r, false)) : h('p', { class: 'big-text' }, '这个月没有单。'),
+      h('div', { class: 'summary-card flat' },
+        h('div', { class: 'sum-label' }, `这个月 ${list.length} 张单${totalQty ? ` · 共 ${formatQty(totalQty)} 公斤` : ''}`),
+        h('div', { class: 'sum-big' }, h('small', null, 'RM '), formatRM(total))),
+      settledAt
+        ? h('div', { class: 'settled-bar' },
+          icon('check'),
+          h('span', { class: 'grow' }, `已结清（${formatDateCN(todayStr(new Date(settledAt)))}）`),
+          ro ? null : btn('改回未结清', toggleSettled, 'plain small-btn'))
+        : (!ro && list.length ? btn([icon('check'), '标成这个月已结清'], toggleSettled, 'plain') : null),
+      list.length ? h('div', { class: 'seg' },
+        btn(`按单据（${list.length}）`, () => { state.monTab = 'receipts'; route(); }, state.monTab === 'receipts' ? 'on' : ''),
+        btn(`按鱼统计（${fishStats.length}）`, () => { state.monTab = 'fish'; route(); }, state.monTab === 'fish' ? 'on' : '')) : null,
+      !list.length ? h('p', { class: 'big-text' }, '这个月没有单。')
+        : state.monTab === 'fish'
+          ? fishStats.map((f) => h('div', { class: 'fish-sum' },
+            h('div', { class: 'grow' },
+              h('div', { class: 'fish-sum-name' }, f.name),
+              h('div', { class: 'fish-sum-qty' }, `${formatQty(f.qtyMilli)} 公斤`)),
+            h('div', { class: 'fish-sum-amt' }, `RM ${formatRM(f.amountCents)}`)))
+          : list.map((r) => recordCard(r, false)),
       list.length ? btn('复制成文字（可以贴到聊天里）', () => copyText(text), 'primary big') : null));
 }
 

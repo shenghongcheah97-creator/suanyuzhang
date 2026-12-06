@@ -1,6 +1,6 @@
 // 【Claude（Anthropic）制作 · 算鱼账 第一阶段】
 // boats.js —— 渔船、鱼名、别名；鱼名使用次数和下一个单号（都从单据推算）
-// 渔船和鱼名只「停用」不删除；旧单存的是快照，改名、停用都不影响旧单
+// 渔船和鱼名可停用或软删除；旧单存的是快照，改名、停用、删除都不影响旧单
 
 import * as db from './db.js';
 
@@ -76,6 +76,15 @@ export async function clearDemoCode() {
 }
 
 export const setBoatActive = (id, active) => db.updateRow('boats', id, (b) => { if (b.active === active) return false; b.active = active; });
+export const deleteBoat = (id) => db.updateRow('boats', id, (b) => { if (b.deleted) return false; b.deleted = 1; });
+export const restoreBoat = (id) => db.updateRow('boats', id, (b) => { if (!b.deleted) return false; b.deleted = 0; });
+// 月结「已结清」标记：存在渔船的 settled = { '2026-12': 时间戳 } 里，自动同步到别的手机
+export const setMonthSettled = (boatId, month, settled) => db.updateRow('boats', boatId, (b) => {
+  const map = { ...(b.settled || {}) };
+  if (settled) map[month] = Date.now();
+  else delete map[month];
+  b.settled = map;
+});
 
 // 按 ▲▼ 调顺序：交换后整列重新编号 1、2、3…
 async function move(store, rows, id, dir) {
@@ -146,6 +155,8 @@ export async function renameItem(id, name) {
 }
 
 export const setItemActive = (id, active) => db.updateRow('items', id, (i) => { if (i.active === active) return false; i.active = active; });
+export const deleteItem = (id) => db.updateRow('items', id, (i) => { if (i.deleted) return false; i.deleted = 1; });
+export const restoreItem = (id) => db.updateRow('items', id, (i) => { if (!i.deleted) return false; i.deleted = 0; });
 export const moveItem = async (boatId, id, dir) => move('items', await listItems(boatId, { includeInactive: true }), id, dir);
 
 // ───────── 别名 ─────────
