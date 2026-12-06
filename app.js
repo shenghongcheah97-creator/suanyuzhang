@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 22; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 23; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -742,7 +742,7 @@ async function burstCamera(onChange, fallback) {
   video.play().catch(() => {});
   let count = 0;
   let saving = Promise.resolve();
-  const countEl = h('div', { class: 'cam-count' }, '对准一张单，按下面的圆按钮');
+  const countEl = h('div', { class: 'cam-count' }, '已经拍了 0 张');
   const thumb = h('img', { class: 'cam-thumb', alt: '' });
   const flash = h('div', { class: 'cam-flash' });
   const shoot = () => {
@@ -771,13 +771,14 @@ async function burstCamera(onChange, fallback) {
       torchOn = !torchOn;
       await track.applyConstraints({ advanced: [{ torch: torchOn }] }).catch(() => {});
       torch.lastChild.textContent = torchOn ? '关灯' : '开灯';
-    }, 'plain cam-torch')
+      torch.classList.toggle('on', torchOn);
+    }, 'cam-torch')
     : null;
   const close = openLayer([h('div', { class: 'cam' },
     video,
-    h('div', { class: 'cam-frame' }, h('span', null, '整张单放在框里')),
+    h('div', { class: 'cam-frame' }),
     flash,
-    h('div', { class: 'cam-top' }, countEl, torch),
+    h('div', { class: 'cam-top' }, countEl, torch, h('div', { class: 'cam-hint' }, '把整张单放进框里，按白色圆按钮拍')),
     h('div', { class: 'cam-bottom' },
       thumb,
       h('button', { type: 'button', class: 'cam-shutter', 'aria-label': '拍这张', onclick: shoot }),

@@ -563,17 +563,18 @@ small { font-size: .6em; font-weight: 700; }
 /* ───── 连续拍 ───── */
 .cam { position: fixed; inset: 0; z-index: 41; background: #000; color: #fff; }
 .cam-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
-.cam-frame { position: absolute; inset: 14% 6% 24%; border: 3px dashed rgba(255, 255, 255, .8); border-radius: 14px; display: flex; align-items: flex-start; justify-content: center; pointer-events: none; }
-.cam-frame span { margin-top: -18px; background: rgba(0, 0, 0, .55); padding: 4px 14px; border-radius: 999px; font-size: 18px; }
-.cam-top { position: absolute; top: 0; left: 0; right: 0; padding: calc(12px + env(safe-area-inset-top)) 14px 12px; display: flex; gap: 10px; align-items: center; justify-content: space-between; background: linear-gradient(rgba(0, 0, 0, .6), transparent); }
-.cam-count { font-size: 24px; font-weight: 800; text-shadow: 0 1px 3px #000; }
-.cam-torch { min-height: 52px; font-size: 20px; padding: 0 14px; flex: none; }
-.cam-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 16px 14px calc(16px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; background: linear-gradient(transparent, rgba(0, 0, 0, .7)); }
+.cam-frame { position: absolute; inset: calc(136px + env(safe-area-inset-top)) 5% 170px; border: 3px dashed rgba(255, 255, 255, .85); border-radius: 14px; display: flex; align-items: flex-start; justify-content: center; pointer-events: none; }
+.cam-hint { width: 100%; font-size: 20px; font-weight: 700; line-height: 1.35; color: #f1f1f1; }
+.cam-top { position: absolute; top: 0; left: 0; right: 0; min-height: calc(84px + env(safe-area-inset-top)); padding: calc(14px + env(safe-area-inset-top)) 16px 14px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; justify-content: space-between; background: rgba(0, 0, 0, .55); }
+.cam-count { flex: 1; min-width: 0; font-size: 26px; font-weight: 800; white-space: nowrap; }
+.btn.cam-torch { width: auto; flex: none; min-height: 56px; padding: 0 18px; font-size: 22px; color: #fff; background: rgba(255, 255, 255, .12); border: 2px solid rgba(255, 255, 255, .75); border-radius: 999px; box-shadow: none; }
+.btn.cam-torch.on { color: #2b2100; background: #ffd95f; border-color: #ffd95f; }
+.cam-bottom { position: absolute; left: 0; right: 0; bottom: 0; min-height: 150px; padding: 16px 14px calc(16px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; background: rgba(0, 0, 0, .55); }
 .cam-thumb { width: 64px; height: 84px; object-fit: cover; border-radius: 8px; border: 2px solid #fff; justify-self: start; background: #222; }
 .cam-thumb:not([src]) { visibility: hidden; }
 .cam-shutter { width: 92px; height: 92px; border-radius: 50%; background: #fff; border: 7px solid rgba(255, 255, 255, .45); background-clip: padding-box; box-shadow: 0 0 0 3px #fff; cursor: pointer; }
 .cam-shutter:active { transform: scale(.92); background: #ddd; }
-.cam-done { justify-self: end; min-height: 64px; font-size: 22px; padding: 0 18px; }
+.btn.cam-done { justify-self: end; width: auto; min-height: 64px; font-size: 22px; padding: 0 18px; }
 .cam-flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
 .cam-flash.go { animation: camflash .25s ease-out; }
 @keyframes camflash { from { opacity: .85; } to { opacity: 0; } }
