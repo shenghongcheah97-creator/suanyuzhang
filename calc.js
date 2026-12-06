@@ -102,9 +102,7 @@ export function formatMonthCN(ym) {
   const [y, m] = ym.split('-').map(Number);
   return `${y}年${m}月`;
 }
-// ───────── 白天 / 晚上 ─────────
-// 6:00～18:59 白天（天亮的背景），19:00～5:59 晚上（天黑的背景）
-export const isNight = (d = new Date()) => d.getHours() >= 19 || d.getHours() < 6;
+// ───────── 晚上（白天 / 晚上的背景在 sky.js） ─────────
 // 21:00～4:59 提醒休息
 export const isRestTime = (d = new Date()) => d.getHours() >= 21 || d.getHours() < 5;
 // 这一晚是哪一晚：过了半夜还算前一天晚上（每晚只提醒一次）

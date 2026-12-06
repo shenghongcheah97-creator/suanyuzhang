@@ -4,7 +4,7 @@
      最小字 20px；可点的东西至少 64px 高；正文和底色对比至少 7:1；不用浅灰小字
      浅色底 + 白色卡片；海绿色 = 主要按钮、金额；红 = 删除、必须处理；琥珀黄 = 提示
      所有金额数字等宽，上下对得齐
-   白天 / 晚上：app.js 按手机时间在 <html> 设 data-theme="day" 或 "night"（6 点～19 点是白天）
+   白天 / 晚上：sky.js 按时段在 <html> 设 data-theme="day" 或 "night"（日落后 40 分钟到日出前 50 分钟是晚上）
      白天 = 天亮的天空和太阳；晚上 = 深蓝夜空、月亮和星星。晚上的颜色一样守 7:1 对比 */
 
 :root {
@@ -85,15 +85,150 @@ body {
 }
 body.noscroll { overflow: hidden; }
 
-/* 背景图：上面是天空（白天太阳、云、海鸥；晚上月亮、星星、流星），下面是海和小渔船
-   固定在最底层，不挡按钮；卡片都是实心的，字不会印在图上 */
-body::after {
-  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
-  background: url(sky-day.svg) right -60px top / auto 300px no-repeat, url(sea-day.svg) left bottom / auto 110px repeat-x;
-}
-[data-theme="night"] body::after { background: url(sky-night.svg) right -60px top / auto 300px no-repeat, url(sea-night.svg) left bottom / auto 110px repeat-x; }
+/* 背景（sky.js 放的 .sky）：固定在最底层，不挡按钮；卡片都是实心的，字不会印在图上
+   html 的 data-phase = dawn 日出 / morning 早上 / noon 中午 / afternoon 下午 / evening 傍晚 / sunset 日落 / night 晚上
+   html 的 data-weather = clear 晴 / few 晴时多云 / cloudy 阴 / drizzle 小雨 / rain 下雨 / heavy 暴雨 / storm 打雷
+   天空最上面的颜色都够浅（对正文 7:1 以上），标题写在上面也看得清楚 */
+.sky { position: fixed; inset: 0; z-index: -1; pointer-events: none; overflow: hidden; }
+.sky > * { position: absolute; transition: opacity 1.2s, top 1.2s, right 1.2s, filter 1.2s; }
+.sky img { display: block; }
+
+/* 天空颜色（白天各时段；有云有雨就变灰） */
+:root[data-phase="dawn"]      { --sky: linear-gradient(180deg, #f6c3a6 0%, #fadcc4 24%, #f6eee4 46%, var(--bg) 62%); }
+:root[data-phase="morning"]   { --sky: linear-gradient(180deg, #c4e3f8 0%, #def0fb 28%, var(--bg) 60%); }
+:root[data-phase="noon"]      { --sky: linear-gradient(180deg, #b4dbf6 0%, #d9eefb 28%, var(--bg) 60%); }
+:root[data-phase="afternoon"] { --sky: linear-gradient(180deg, #cde7f8 0%, #e4f1f5 26%, var(--bg) 58%); }
+:root[data-phase="evening"]   { --sky: linear-gradient(180deg, #f8d59a 0%, #fae6c2 26%, #f5efe4 46%, var(--bg) 62%); }
+:root[data-phase="sunset"]    { --sky: linear-gradient(180deg, #f4a98a 0%, #f8c7a4 22%, #f7e1cc 42%, var(--bg) 62%); }
+:root[data-theme="day"][data-weather="cloudy"]  { --sky: linear-gradient(180deg, #d3dbe0 0%, #e3e8eb 28%, var(--bg) 60%); }
+:root[data-theme="day"][data-weather="drizzle"] { --sky: linear-gradient(180deg, #c3ccd3 0%, #dce2e6 28%, var(--bg) 60%); }
+:root[data-theme="day"][data-weather="rain"]    { --sky: linear-gradient(180deg, #b6c0c8 0%, #d3dade 30%, var(--bg) 62%); }
+:root[data-theme="day"][data-weather="heavy"],
+:root[data-theme="day"][data-weather="storm"]   { --sky: linear-gradient(180deg, #a3adb6 0%, #c7cfd5 30%, #e4e8ea 50%, var(--bg) 64%); }
+:root[data-theme="night"][data-weather="rain"],
+:root[data-theme="night"][data-weather="heavy"],
+:root[data-theme="night"][data-weather="storm"] { --sky: linear-gradient(180deg, #0b1422 0%, #121d2b 30%, var(--bg) 62%); }
+
+/* 太阳：一天里从低（日出）到高（中午）再到低（日落），颜色从橘红到金黄再到红 */
+.sky-sun { width: 66px; height: 66px; border-radius: 50%; right: 46px; top: 44px;
+  background: radial-gradient(circle at 40% 38%, #fff8d2 0%, #ffd95f 55%, #ffb830 100%);
+  box-shadow: 0 0 0 14px rgba(255, 220, 120, .28), 0 0 60px 34px rgba(255, 220, 130, .45); }
+:root[data-phase="dawn"] .sky-sun { top: 118px; right: 28px; width: 78px; height: 78px; background: radial-gradient(circle at 40% 38%, #ffe6c4 0%, #ff9f68 60%, #f0744a 100%); box-shadow: 0 0 0 16px rgba(255, 160, 110, .25), 0 0 80px 50px rgba(255, 170, 120, .45); }
+:root[data-phase="morning"] .sky-sun { top: 58px; right: 40px; }
+:root[data-phase="noon"] .sky-sun { top: 18px; right: 120px; background: radial-gradient(circle at 40% 38%, #fffdf0 0%, #ffe680 60%, #ffc940 100%); }
+:root[data-phase="afternoon"] .sky-sun { top: 44px; right: 46px; }
+:root[data-phase="evening"] .sky-sun { top: 96px; right: 34px; width: 72px; height: 72px; background: radial-gradient(circle at 40% 38%, #fff0c8 0%, #ffb648 60%, #f08a2c 100%); box-shadow: 0 0 0 16px rgba(255, 180, 90, .25), 0 0 80px 46px rgba(255, 180, 100, .45); }
+:root[data-phase="sunset"] .sky-sun { top: 150px; right: 24px; width: 84px; height: 84px; background: radial-gradient(circle at 42% 40%, #ffd2a8 0%, #f6743f 60%, #d9472c 100%); box-shadow: 0 0 0 18px rgba(240, 110, 70, .22), 0 0 90px 60px rgba(245, 130, 90, .42); }
+:root[data-theme="night"] .sky-sun { opacity: 0; }
+/* 阴天、下雨：太阳躲在云后面 */
+:root[data-weather="cloudy"] .sky-sun, :root[data-weather="drizzle"] .sky-sun { opacity: .45; }
+:root[data-weather="rain"] .sky-sun, :root[data-weather="heavy"] .sky-sun, :root[data-weather="storm"] .sky-sun { opacity: 0; }
+
+/* 月亮和星星（晚上） */
+.sky-moon { right: -60px; top: 0; height: 300px; opacity: 0; }
+:root[data-theme="night"] .sky-moon { opacity: 1; }
+:root[data-theme="night"][data-weather="cloudy"] .sky-moon, :root[data-theme="night"][data-weather="drizzle"] .sky-moon { opacity: .5; }
+:root[data-theme="night"][data-weather="rain"] .sky-moon, :root[data-theme="night"][data-weather="heavy"] .sky-moon, :root[data-theme="night"][data-weather="storm"] .sky-moon { opacity: 0; }
 /* 只有主页把太阳 / 月亮放在中间；别的页面挪到右上角，不挡标题 */
-body.at-home::after { background-position: right top, left bottom; }
+body.at-home .sky-moon { right: 0; }
+body:not(.at-home) .sky-sun { margin-right: -40px; }
+
+/* 云：晴天一朵，多云三朵，阴天下雨五朵；下雨越大越灰 */
+.sky-clouds { inset: 0 0 auto 0; height: 320px; }
+.cl { position: absolute; opacity: 0; transition: opacity 1.2s, filter 1.2s; animation: cloud-drift 70s ease-in-out infinite alternate; }
+.cl1 { width: 120px; right: 70px; top: 120px; }
+.cl2 { width: 96px; right: 190px; top: 56px; animation-duration: 90s; animation-direction: alternate-reverse; }
+.cl3 { width: 140px; right: -20px; top: 30px; animation-duration: 80s; }
+.cl4 { width: 170px; right: 230px; top: 150px; animation-duration: 110s; animation-direction: alternate-reverse; }
+.cl5 { width: 150px; right: 10px; top: 210px; animation-duration: 95s; }
+:root[data-weather="clear"] .cl1 { opacity: .9; }
+:root[data-weather="few"] :is(.cl1, .cl2, .cl3) { opacity: .95; }
+:root:is([data-weather="cloudy"], [data-weather="drizzle"], [data-weather="rain"], [data-weather="heavy"], [data-weather="storm"]) .cl { opacity: .95; }
+:root[data-weather="drizzle"] .cl { filter: brightness(.93) saturate(.7); }
+:root[data-weather="rain"] .cl { filter: brightness(.82) saturate(.5); }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .cl { filter: brightness(.66) saturate(.4); }
+:root[data-theme="night"] .cl { filter: brightness(.32) saturate(.6); }
+:root[data-theme="night"] .sky-clouds { opacity: .55; }
+:root[data-theme="night"][data-weather="clear"] .cl1 { opacity: 0; }
+:root[data-phase="sunset"] .cl, :root[data-phase="dawn"] .cl { filter: sepia(.45) saturate(1.6) hue-rotate(-18deg) brightness(.98); }
+@keyframes cloud-drift { from { transform: translateX(-26px); } to { transform: translateX(30px); } }
+
+/* 海鸥：从右边飞到左边，翅膀一上一下；晚上和大雨不飞；傍晚日落时是黑色的剪影 */
+.sky-birds { inset: 0 0 auto 0; height: 300px; opacity: 1; }
+.bd { position: absolute; left: 100%; animation: bird-cross 26s linear infinite; }
+.bd img { width: 34px; animation: bird-bob 3.2s ease-in-out infinite alternate; }
+.bd1 { top: 70px; }
+.bd2 { top: 110px; animation-duration: 33s; animation-delay: -12s; }
+.bd2 img { width: 26px; animation-delay: -1s; }
+.bd3 { top: 46px; animation-duration: 41s; animation-delay: -25s; }
+.bd3 img { width: 22px; animation-delay: -2s; }
+:root[data-theme="night"] .sky-birds,
+:root:is([data-weather="rain"], [data-weather="heavy"], [data-weather="storm"]) .sky-birds { opacity: 0; }
+:root:is([data-phase="evening"], [data-phase="sunset"], [data-phase="dawn"]) .bd img { filter: brightness(.35); }
+@keyframes bird-cross { from { transform: translateX(40px); } to { transform: translateX(calc(-100vw - 120px)); } }
+@keyframes bird-bob { from { transform: translateY(-10px); } to { transform: translateY(12px); } }
+
+/* 雨：两层雨丝往下掉，远的慢、近的快；小雨只有一层 */
+.sky-rain { inset: 0; opacity: 0; z-index: 1; }
+.sky-rain i { position: absolute; left: -10%; right: -10%; top: -200px; bottom: 0; background: url(rain.svg) 0 0 / 200px 200px repeat; animation: rain-fall .9s linear infinite; }
+.sky-rain .r2 { background-size: 150px 150px; background-position: 70px 40px; animation-duration: .7s; opacity: .7; }
+:root[data-weather="drizzle"] .sky-rain { opacity: .5; }
+:root[data-weather="drizzle"] .sky-rain i { animation-duration: 1.4s; }
+:root[data-weather="drizzle"] .sky-rain .r2 { display: none; }
+:root[data-weather="rain"] .sky-rain { opacity: .8; }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .sky-rain { opacity: 1; }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .sky-rain i { animation-duration: .55s; background-size: 120px 120px; }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .sky-rain .r2 { animation-duration: .42s; background-size: 90px 90px; }
+:root[data-theme="night"] .sky-rain { filter: invert(1) brightness(1.4); }
+@keyframes rain-fall { to { transform: translateY(200px); } }
+
+/* 打雷：每隔一阵子天空闪两下，闪电出现一下（很慢，不会一直闪） */
+.sky-bolt { width: 40px; right: 96px; top: 8px; opacity: 0; }
+.sky-flash { inset: 0; background: #fff; opacity: 0; }
+:root[data-weather="storm"] .sky-bolt { animation: bolt 9s infinite; }
+:root[data-weather="storm"] .sky-flash { animation: flash 9s infinite; }
+@keyframes flash { 0%, 88% { opacity: 0; } 89% { opacity: .5; } 90% { opacity: 0; } 92% { opacity: .35; } 94%, 100% { opacity: 0; } }
+@keyframes bolt { 0%, 88% { opacity: 0; } 89%, 93% { opacity: 1; } 95%, 100% { opacity: 0; } }
+
+/* 下面的海：三层浪往左推、上下起伏；小渔船从右边慢慢开到左边，跟着浪摇。浪大（暴雨、打雷）船摇得厉害 */
+.sky-sea { left: 0; right: 0; bottom: 0; height: 110px; overflow: hidden;
+  --sea1: #c3e5ea; --sea2: #a3d5de; --sea3: #86c6d1; --foam: rgba(255, 255, 255, .6); }
+:root[data-theme="night"] .sky-sea { --sea1: #13304a; --sea2: #0f2840; --sea3: #0b2034; --foam: rgba(42, 74, 102, .8); }
+:root[data-theme="day"]:is([data-weather="rain"], [data-weather="heavy"], [data-weather="storm"]) .sky-sea { --sea1: #c2d0d4; --sea2: #a9bcc2; --sea3: #92a9b0; }
+.wv { position: absolute; inset: 0; animation: swell 4s ease-in-out infinite alternate; }
+.wv svg { position: absolute; left: 0; top: 0; width: 200%; height: 100%; animation: wave-slide 30s linear infinite; }
+.wv1 path { fill: var(--sea1); }
+.wv2 path { fill: var(--sea2); }
+.wv3 path { fill: var(--sea3); }
+.wv3 .foam { fill: none; stroke: var(--foam); stroke-width: 2; stroke-linecap: round; }
+.wv1 { animation-duration: 5s; }
+.wv1 svg { animation-duration: 40s; }
+.wv2 { animation-duration: 3.6s; animation-delay: -1.5s; }
+.wv2 svg { animation-duration: 26s; animation-direction: reverse; }
+.wv3 svg { animation-duration: 18s; }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .wv { animation-duration: 1.8s; }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .wv svg { animation-duration: 9s; }
+@keyframes wave-slide { to { transform: translateX(-50%); } }
+@keyframes swell { from { transform: translateY(-3px); } to { transform: translateY(4px); } }
+
+.boat { position: absolute; left: 100%; bottom: 52px; width: 52px; animation: boat-sail 60s linear infinite; animation-delay: -20s; }
+.boat-rock { transform-origin: 50% 90%; animation: boat-rock 3s ease-in-out infinite alternate; }
+.boat img { width: 100%; }
+.boat-night, :root[data-theme="night"] .boat-day { display: none; }
+:root[data-theme="night"] .boat-night { display: block; }
+:root:is([data-weather="heavy"], [data-weather="storm"]) .boat-rock { animation: boat-rock-hard 1.4s ease-in-out infinite alternate; }
+@keyframes boat-sail { from { transform: translateX(20px); } to { transform: translateX(calc(-100vw - 80px)); } }
+@keyframes boat-rock { from { transform: translateY(-2px) rotate(-4deg); } to { transform: translateY(4px) rotate(4deg); } }
+@keyframes boat-rock-hard { from { transform: translateY(-4px) rotate(-9deg); } to { transform: translateY(6px) rotate(9deg); } }
+
+/* 日出、傍晚、日落：海面带一点橘色 */
+.sky-sea::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, transparent 30%, rgba(255, 140, 80, .28)); opacity: 0; transition: opacity 1.2s; }
+:root:is([data-phase="dawn"], [data-phase="evening"], [data-phase="sunset"]) .sky-sea::after { opacity: 1; }
+
+@media (prefers-reduced-motion: reduce) {
+  .sky *, .sky *::after { animation: none !important; }
+  .sky-birds, .sky-flash, .sky-bolt { display: none; }
+}
 #app { max-width: 640px; margin: 0 auto; padding: calc(12px + env(safe-area-inset-top)) 16px calc(130px + env(safe-area-inset-bottom)); }
 h1, h2, p { margin: 0; }
 p, li { font-size: 22px; }
@@ -442,3 +577,6 @@ small { font-size: .6em; font-weight: 700; }
 .cam-flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
 .cam-flash.go { animation: camflash .25s ease-out; }
 @keyframes camflash { from { opacity: .85; } to { opacity: 0; } }
+
+/* 主页同步状态旁边的天气（例：小雨 26°） */
+.wx { font-size: 20px; font-weight: 700; color: var(--ink-2); margin-left: 10px; white-space: nowrap; }

@@ -8,8 +8,9 @@ import {
 } from './ui.js';
 import {
   formatRM, formatQty, parseQty, parseMoney, lineAmount, sumTotal, typeKey, priceJump,
-  todayStr, monthOf, formatDateCN, weekdayCN, formatMonthCN, formatDateTime, isNight, isRestTime, nightOf, greeting,
+  todayStr, monthOf, formatDateCN, weekdayCN, formatMonthCN, formatDateTime, isRestTime, nightOf, greeting,
 } from './calc.js';
+import { phaseOf, weatherKind, paintSky, WEATHER_NAMES } from './sky.js';
 import * as db from './db.js';
 import * as boats from './boats.js';
 import * as prices from './prices.js';
@@ -26,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 20; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 21; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -107,15 +108,46 @@ async function paintSyncBar() {
 const onQueueChange = () => { if (location.hash === '#/batch' || location.hash === '#/home') route(); };
 
 // ═════════ 启动 ═════════
-// ═════════ 白天 / 晚上 ═════════
-// 按手机时间换背景：白天天亮，晚上天黑；每分钟看一次，切回 App 也看一次
+// ═════════ 天空：时段 + 天气 ═════════
+// 按手机时间换背景（日出、早上、中午、下午、傍晚、日落、晚上），按所在地方的天气加云、雨、打雷
+// 每分钟看一次时间，切回 App 也看一次；天气 20 分钟问一次（要登录、有网络；拿不到就当晴天）
+let weather = null; // { at, code, temp, rain, cloud, sunrise, sunset, src }
+const freshWeather = () => (weather && Date.now() - weather.at < 3 * 3600e3 ? weather : null);
+const weatherText = () => {
+  const w = freshWeather();
+  return w ? `　${WEATHER_NAMES[weatherKind(w.code, w.rain)]}${w.temp != null ? ` ${Math.round(w.temp)}°` : ''}` : '';
+};
 function applyTheme() {
-  const night = isNight();
-  const root = document.documentElement;
-  if (root.dataset.theme === (night ? 'night' : 'day')) return;
-  root.dataset.theme = night ? 'night' : 'day';
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', night ? '#08142b' : '#cde7f8');
-  if (location.hash === '#/home') route(); // 主页的问候语跟着换
+  const w = freshWeather();
+  const changed = paintSky(phaseOf(new Date(), weather?.sunrise, weather?.sunset), w ? weatherKind(w.code, w.rain) : 'clear');
+  if (changed && location.hash === '#/home') route(); // 主页的问候语跟着换
+}
+
+// 手机定位：只要大概（四舍五入到约 10 公里），只存在这台手机
+const getPlace = () => new Promise((res, rej) => navigator.geolocation
+  ? navigator.geolocation.getCurrentPosition((p) => res({ lat: Math.round(p.coords.latitude * 10) / 10, lon: Math.round(p.coords.longitude * 10) / 10 }), rej, { enableHighAccuracy: false, maximumAge: 3600e3, timeout: 15000 })
+  : rej(new Error('no geolocation')));
+// 在设定里按过「用手机定位」才用；已经允许过就顺便更新位置（不会再问），没有就用上次存的
+async function weatherPlace() {
+  const saved = state.settings?.weatherGeo;
+  if (!saved) return null;
+  let granted = false;
+  try { granted = (await navigator.permissions.query({ name: 'geolocation' })).state === 'granted'; } catch { /* 旧手机没有这个 */ }
+  if (!granted) return saved;
+  const p = await getPlace().catch(() => null);
+  if (p && (p.lat !== saved.lat || p.lon !== saved.lon)) { await db.saveSettings({ weatherGeo: p }); await refreshSettings(); }
+  return p || saved;
+}
+async function refreshWeather(force = false) {
+  if (!force && weather && Date.now() - weather.at < 20 * 60000) return;
+  if (!state.settings?.session || !navigator.onLine) return;
+  try {
+    const w = await sync.post('/weather', (await weatherPlace()) || {}, 15000);
+    weather = { code: w.code, temp: w.temp, rain: w.rain, cloud: w.cloud, sunrise: w.sunrise, sunset: w.sunset, src: w.src, at: Date.now() };
+    await db.setMeta('weather', weather);
+  } catch { return; }
+  applyTheme();
+  document.querySelectorAll('.wx').forEach((el) => { el.textContent = weatherText(); });
 }
 
 // 晚上 9 点以后打开主页：提醒休息，每晚只提醒一次；不挡着她，按一下就关
@@ -154,6 +186,11 @@ async function boot() {
   try {
     await db.openDB();
     await refreshSettings();
+    weather = (await db.getMeta('weather').catch(() => null)) || null;
+    applyTheme();
+    refreshWeather();
+    setInterval(() => refreshWeather(), 5 * 60000);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') refreshWeather(); });
   } catch (e) {
     console.error(e);
     return mount(h('p', { class: 'big-text' }, '这台手机打不开资料库。请用 Chrome（安卓）或 Safari（苹果）打开。'));
@@ -490,7 +527,8 @@ async function pageHome(show) {
             if ((await sync.syncNow()) === 'disabled') toast('现在资料只存在这台手机里');
             route();
           },
-        }, h('span', { class: 'dot ' + dot }), label))),
+        }, h('span', { class: 'dot ' + dot }), label),
+        h('span', { class: 'wx' }, weatherText()))),
     queue.length ? btn([icon('camera'), `还有 ${queue.length} 张照片没核对`, icon('next')], () => go('#/batch'), 'queue-btn') : null,
     ro ? h('div', { class: 'hint' }, '只读模式：只能看，不能改') : null,
     isRestTime() ? h('div', { class: 'rest-note' }, icon('moon'), '很晚了，不要工作了，早点休息吧') : null,
@@ -1721,6 +1759,27 @@ async function pageSettings(show) {
       }, 'plain'));
 
   // 通知：每台手机自己选要收哪几种
+  // 天气：背景照所在地方的天气；按一下用手机定位，更准
+  const weatherBox = () => {
+    const w = freshWeather();
+    const where = { gps: '按手机定位', ip: '按网络的大概位置', default: '按马六甲' };
+    return section('天气',
+      h('p', null, '背景的天空会照你所在地方现在的天气：晴天、多云、小雨、下雨、暴雨、打雷。'),
+      h('p', null, w ? `现在：${WEATHER_NAMES[weatherKind(w.code, w.rain)]}${w.temp != null ? ` ${Math.round(w.temp)}°` : ''}（${where[w.src] || ''}）` : '现在：还没拿到天气（要有网络）'),
+      s.weatherGeo
+        ? btn('不用手机定位', async () => { await db.saveSettings({ weatherGeo: null }); await refreshSettings(); await refreshWeather(true); route(); }, 'plain')
+        : btn([icon('cloud'), '用手机定位（天气更准）'], async () => {
+          try {
+            await db.saveSettings({ weatherGeo: await getPlace() });
+            await refreshSettings();
+            toast('好了，天气照你所在的地方');
+          } catch {
+            await alertDialog('没有拿到位置（可能没有允许）。先用网络的大概位置。');
+          }
+          await refreshWeather(true);
+          route();
+        }, 'plain'));
+  };
   const notifyBox = () => {
     if (!sync.pushSupported()) {
       return section('通知', h('p', null, isIOS() && !isStandalone() ? '要先把「算鱼账」加到主屏幕，从桌面打开，才能收通知。' : '这台手机不支持通知。'));
@@ -1768,6 +1827,7 @@ async function pageSettings(show) {
       ro ? null : btn(s.loginName ? '改手机号/用户名或密码' : '设定手机号或用户名登录', async () => { await editLogin(); route(); }, 'plain'),
       ro ? null : btn('登出', doLogout, 'danger-outline')),
     notifyBox(),
+    weatherBox(),
     section('抄到纸单',
       btn([h('span', { class: 'grow sw-text' }, h('b', null, '抄好一行就打勾'), h('span', null, '点一下那行的金额，那行变灰，不会抄重或漏抄')),
         h('span', { class: 'switch' + (copyOn() ? ' on' : '') }, copyOn() ? '开' : '关')], async () => {

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 60">
+<!-- 【Claude（Anthropic）制作】算鱼账 云（颜色由 CSS 的 filter 调深调浅） -->
+<g fill="#d8e5ec" transform="translate(0 4)"><circle cx="30" cy="36" r="20"/><circle cx="58" cy="24" r="24"/><circle cx="88" cy="36" r="18"/><rect x="12" y="34" width="96" height="22" rx="11"/></g>
+<g fill="#fff"><circle cx="30" cy="36" r="20"/><circle cx="58" cy="24" r="24"/><circle cx="88" cy="36" r="18"/><rect x="12" y="34" width="96" height="22" rx="11"/></g>
+</svg>

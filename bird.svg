@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 44 24">
+<!-- 【Claude（Anthropic）制作】算鱼账 会拍翅膀的海鸥（往左飞） -->
+<style>
+.w{transform-box:view-box;transform-origin:22px 13px;animation:flap .55s ease-in-out infinite alternate}
+@keyframes flap{from{transform:scaleY(1)}to{transform:scaleY(-.55)}}
+@media (prefers-reduced-motion: reduce){*{animation:none!important}}
+</style>
+<g fill="none" stroke="#3f6474" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+<path class="w" d="M22 13Q15 3 4 7M22 13Q29 3 40 7"/>
+<path d="M19 13.5q3 1.5 6 0" stroke-width="2.4"/>
+</g>
+</svg>
