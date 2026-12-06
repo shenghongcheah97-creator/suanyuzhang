@@ -68,8 +68,22 @@ export function icon(name, cls = '') {
 
 export function mount(...nodes) {
   closeLayers();
+  const y = scrollFor(location.hash || '#/home');
   document.getElementById('app').replaceChildren(...nodes.flat().filter(Boolean));
-  window.scrollTo(0, 0);
+  window.scrollTo(0, y);
+}
+
+// 像真的 App：同一页重画（例如按了标记、删了一条）停在原来的位置；回到看过的页面（按返回）回到原来看到的地方；去新的页面才从最上面开始
+const pageStack = []; // [{ hash, y }]，最后一个是现在这一页
+function scrollFor(hash) {
+  const cur = pageStack[pageStack.length - 1];
+  if (cur?.hash === hash) return window.scrollY;
+  if (cur) cur.y = window.scrollY;
+  const i = pageStack.map((p) => p.hash).lastIndexOf(hash);
+  if (i >= 0) { pageStack.length = i + 1; return pageStack[i].y; }
+  pageStack.push({ hash, y: 0 });
+  if (pageStack.length > 30) pageStack.shift();
+  return 0;
 }
 
 export const topBar = (title, onBack) =>
@@ -266,9 +280,12 @@ export function undoBar(text, onUndo, seconds = 5) {
     ended = true;
     clearInterval(timer);
     bar.remove();
+    document.body.classList.remove('has-undo');
     if (undoNow === end) undoNow = null;
   };
-  const timer = setInterval(() => { left--; left <= 0 ? end() : paint(); }, 1000);
+  // 放在最下面：有固定的按钮条（例如「确认保存」）就放在它上面，不挡按钮；页面下面多留空位，最后几项可以滑上来
+  const place = () => { const bb = document.querySelector('.bottom-bar'); bar.style.bottom = bb ? `${bb.offsetHeight + 10}px` : ''; };
+  const timer = setInterval(() => { left--; left <= 0 ? end() : (paint(), place()); }, 1000);
   b.addEventListener('click', async () => {
     end();
     try { await onUndo(); toast('已撤销'); } catch (e) { showError(e); }
@@ -276,6 +293,8 @@ export function undoBar(text, onUndo, seconds = 5) {
   paint();
   undoNow = end;
   document.body.append(bar);
+  document.body.classList.add('has-undo');
+  place();
 }
 
 // 任何错误都转成白话中文，不出现技术名词
