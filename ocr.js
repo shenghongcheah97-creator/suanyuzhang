@@ -78,6 +78,9 @@ export function cleanFishName(raw) {
     .trim();
 }
 
+// 单上已经写的金额 → 分（可以很大，例如 1212.00）；不合理就是 null
+const cents = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e6 ? Math.round(v * 100) : null);
+
 // 篮子重量 [61, 30] → 加起来的千分之一公斤（91000）；有一个不合理就当没有
 function partsSum(parts) {
   if (!Array.isArray(parts) || !parts.length || parts.length > 20) return null;
@@ -118,6 +121,8 @@ export function validateOcr(data, items) {
       confidence: CONF.includes(l.confidence) ? l.confidence : 'low',
       parts: partsMilli != null ? l.parts.map(Number) : null,
       partsMilli,
+      row: Number.isInteger(l.row) && l.row >= 1 && l.row <= 50 ? l.row : null, // 单上第几行
+      writtenAmountCents: cents(l.writtenAmount), // 船家已经写在单上的金额
     };
   }).reduce((out, l) => {
     // 只有篮子重量、没鱼名没数量的一行：是上一行写不下接过来的，并进上一行
@@ -150,7 +155,189 @@ export function slipMeta(data, today = todayStr()) {
       date = real(make(y)) ? make(y) : null;
     }
   }
-  return { no, date, boat };
+  return { no, date, boat, style: slipStyleFrom(data?.style), writtenTotalCents: cents(data?.writtenTotal) };
+}
+
+// ───────── 在照片上找「银额」每一行的格子（用来在照片上直接写金额）─────────
+// 识别只负责告诉我们「银额」那一栏大概在左右哪里（这个它读得准）；上下哪一行，由手机自己找照片上印的横线：
+// 在那一栏里一横排一横排看，深色点占了大半的就是格线；格线之间一样高的格子，从上往下就是第 1、2、3…行
+// 两个要小心的地方（第二批真单试出来的）：
+//   表头下面那条线常常是浅色的（蓝线），要用比较松的标准再找一次，不然第 1 行会跟表头并在一起
+//   「总计」格子紧接在最后一行下面、一样高，要用识别给的总计位置把它分出来，不能当成一行
+// 给了「数量」那一栏的位置，还会看每一行数量格里有没有手写字（inked：有字的是第几行），用来改正识别读错的行号
+// 回传 { rows: [[ymin, xmin, ymax, xmax] …]（第 1 行开始，0～1000）, total, inked }；找不到就回传 null
+export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) {
+  if (!Array.isArray(col) || col.length !== 2 || !(col[0] < col[1])) return null;
+  const bmp = await createImageBitmap(blob);
+  const W = bmp.width, H = bmp.height;
+  const x0 = (col[0] / 1000) * W, x1 = (col[1] / 1000) * W;
+  const sx = Math.round(x0 + (x1 - x0) * 0.1), sw = Math.max(12, Math.round((x1 - x0) * 0.8));
+  const cv = document.createElement('canvas');
+  cv.width = sw; cv.height = H;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  g.drawImage(bmp, sx, 0, sw, H, 0, 0, sw, H);
+  const px = g.getImageData(0, 0, sw, H).data;
+  // 每一横排：这一排的亮度（取比较亮的那些点 = 纸的颜色）
+  const rowLum = new Float32Array(H * sw);
+  const paper = new Float32Array(H);
+  for (let y = 0; y < H; y++) {
+    const vals = [];
+    for (let x = 0; x < sw; x++) {
+      const i = (y * sw + x) * 4;
+      const v = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+      rowLum[y * sw + x] = v;
+      vals.push(v);
+    }
+    vals.sort((a, b) => a - b);
+    paper[y] = vals[Math.floor(vals.length * 0.9)];
+  }
+  // 纸的亮度取上下 20 排里最亮的（格线那一排本身整排都暗，不能拿它当纸）
+  const prof = new Float32Array(H);
+  const weak = new Float32Array(H); // 比较松的标准：浅色的线也算
+  for (let y = 0; y < H; y++) {
+    let p = 0;
+    for (let k = Math.max(0, y - 20); k <= Math.min(H - 1, y + 20); k++) p = Math.max(p, paper[k]);
+    let dark = 0, light = 0;
+    for (let x = 0; x < sw; x++) {
+      const v = rowLum[y * sw + x];
+      if (v < p * 0.62) dark++;
+      if (v < p * 0.82) light++;
+    }
+    prof[y] = dark / sw;
+    weak[y] = light / sw;
+  }
+  // 照片有点斜时格线会占好几排：上下 2 排合起来看
+  const lines = [];
+  let start = -1;
+  for (let y = 0; y <= H; y++) {
+    const v = y < H ? Math.max(prof[y], y > 0 ? prof[y - 1] : 0, y + 1 < H ? prof[y + 1] : 0) : 0;
+    if (v >= 0.45 && start < 0) start = y;
+    if (v < 0.45 && start >= 0) { lines.push((start + y - 1) / 2); start = -1; }
+  }
+  const merged = lines.filter((y, i) => i === 0 || y - lines[i - 1] > 6);
+  const gaps = merged.slice(1).map((y, i) => [merged[i], y]);
+  if (gaps.length < 4) return null;
+  const hs = gaps.map(([a, b]) => b - a).sort((a, b) => a - b);
+  const rowH = hs[Math.floor(hs.length / 2)];
+  // 最长一串高度差不多的格子 = 第 1 行到最后一行
+  let best = [], cur = [];
+  for (const gp of gaps) {
+    const hgt = gp[1] - gp[0];
+    if (hgt > rowH * 0.7 && hgt < rowH * 1.35) cur.push(gp); else cur = [];
+    if (cur.length > best.length) best = [...cur];
+  }
+  if (best.length < 4) { bmp.close?.(); return null; }
+  const n = (v, total) => Math.round((v / total) * 1000);
+  const paperOf = ([a, b]) => { let s = 0; for (let y = Math.ceil(a) + 2; y < b - 2; y++) s += paper[y]; return s / Math.max(1, b - a - 4); };
+  const bodyPaper = best.map(paperOf).sort((a, b) => a - b)[Math.floor(best.length / 2)];
+
+  // 总计格子：识别给的总计位置落在哪一格，那一格（和它下面的）就不是行
+  let total = null;
+  if (Array.isArray(totalBox) && totalBox.length === 4) {
+    const mid = ((totalBox[0] + totalBox[2]) / 2 / 1000) * H;
+    const k = best.findIndex(([a, b]) => mid >= a - rowH * 0.3 && mid <= b + rowH * 0.3);
+    if (k >= 1) { total = best[k]; best = best.slice(0, k); }
+  }
+
+  // 表头刚好跟一行一样高时会被算进来：最上面那格底色有颜色（比白纸暗，或明显偏某个颜色），就拿掉
+  const tintOf = ([a, b]) => { // 这一格纸的颜色偏多少（蓝 - 红、绿 - 红取大的），不看格线和字
+    let s = 0, c = 0;
+    for (let y = Math.ceil(a) + 3; y < b - 3; y++) for (let x = 0; x < sw; x++) {
+      const i = (y * sw + x) * 4;
+      if (rowLum[y * sw + x] < paper[y] * 0.8) continue;
+      s += Math.max(px[i + 2] - px[i], px[i + 1] - px[i], px[i] - px[i + 2]);
+      c++;
+    }
+    return c ? s / c : 0;
+  };
+  const bodyTint = best.map(tintOf).sort((a, b) => a - b)[Math.floor(best.length / 2)];
+  while (best.length > 4 && (paperOf(best[0]) < bodyPaper * 0.93 || tintOf(best[0]) > bodyTint + 10)) best.shift();
+
+  // 往上补：表头下面那条浅色的线（下面是白底的格子就是一行，是有颜色的底就是表头了，停）
+  for (let step = 0; step < 3; step++) {
+    const top = best[0][0];
+    let at = -1, max = 0;
+    for (let y = Math.max(0, Math.round(top - rowH * 1.35)); y <= top - rowH * 0.65; y++) if (weak[y] > max) { max = weak[y]; at = y; }
+    if (at < 0 || max < 0.4 || paperOf([at, top]) < bodyPaper * 0.93) break;
+    best.unshift([at, top]);
+  }
+
+  // 每一行的数量格里有没有手写字：有字的格子，深色点会比空格子多很多
+  let inked = null;
+  if (Array.isArray(qtyCol) && qtyCol.length === 2 && qtyCol[0] < qtyCol[1]) {
+    const qx = Math.round((qtyCol[0] / 1000) * W), qw = Math.max(12, Math.round(((qtyCol[1] - qtyCol[0]) / 1000) * W));
+    const ix = Math.round(qw * 0.12), iw = Math.max(6, Math.round(qw * 0.76));
+    const c2 = document.createElement('canvas');
+    c2.width = iw; c2.height = H;
+    const g2 = c2.getContext('2d', { willReadFrequently: true });
+    g2.drawImage(bmp, qx + ix, 0, iw, H, 0, 0, iw, H);
+    const q = g2.getImageData(0, 0, iw, H).data;
+    const ink = best.map(([a, b]) => {
+      const y0 = Math.round(a + (b - a) * 0.22), y1 = Math.round(b - (b - a) * 0.22);
+      const vals = [];
+      for (let y = y0; y < y1; y++) for (let x = 0; x < iw; x++) { const i = (y * iw + x) * 4; vals.push(0.299 * q[i] + 0.587 * q[i + 1] + 0.114 * q[i + 2]); }
+      if (!vals.length) return 0;
+      const sorted = [...vals].sort((m, k) => m - k);
+      const pap = sorted[Math.floor(sorted.length * 0.9)];
+      return vals.filter((v) => v < pap * 0.6).length / vals.length;
+    });
+    inked = ink.map((v, i) => (v > 0.025 ? i + 1 : 0)).filter(Boolean);
+  }
+  bmp.close?.();
+  return {
+    rows: best.map(([a, b]) => [n(a, H), n(x0, W), n(b, H), n(x1, W)]),
+    total: total ? [n(total[0], H), n(x0, W), n(total[1], H), n(x1, W)] : (totalBox || null),
+    inked,
+  };
+}
+
+// 拍照单：量好照片上的格子（给「照片上写金额」用），顺便用数量格有没有字改正行号
+// raw = Worker 原样的识别结果；d = 草稿（每一行的 row 会被改正，d.grid 存格子位置）
+export async function measureDraft(d, raw) {
+  if (!d.photoId || !raw?.amountCol) return;
+  const p = await db.dbGet('photos', d.photoId);
+  if (!p?.data) return;
+  let found = null;
+  try { found = await findAmountRows(new Blob([p.data], { type: p.mime || 'image/jpeg' }), raw.amountCol, raw.totalBox, raw.qtyCol); } catch { found = null; }
+  if (!found) return;
+  const rows = alignRows(found, d.lines.map((l) => l.row));
+  d.grid = { rows: found.rows, total: found.total };
+  if (rows) d.lines.forEach((l, i) => { l.row = rows[i]; });
+}
+
+// 识别读的行号 vs 手机看到有手写字的行：
+//   每一行都差同样多（例如都多 1）→ 是手机把表头的一部分当成第 1 行了，格子往下挪，用识别的行号
+//   只有个别不一样 → 识别读错了那一行，用有字的行
+//   行数对不上 → 都不改
+// found 会被改（拿掉多出来的格子）；回传每一行的行号，或 null
+export function alignRows(found, modelRows) {
+  const ink = found?.inked;
+  if (!ink || ink.length !== modelRows.length || !ink.length) return null;
+  const k = ink[0] - modelRows[0];
+  if (modelRows.every(Number.isInteger) && k > 0 && ink.every((r, i) => r - modelRows[i] === k) && found.rows.length - k >= 4) {
+    found.rows = found.rows.slice(k);
+    found.inked = ink.map((r) => r - k);
+  }
+  return [...found.inked];
+}
+
+// ───────── 纸单的颜色（表头底色、表头字、格线）─────────
+export const DEFAULT_SLIP_STYLE = { headerBg: '#dbe9f7', headerText: '#24589a', line: '#2b2b2b' };
+const lum = (hex) => {
+  const c = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+};
+const contrast = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+const isHex = (v) => typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v);
+// 照片读到的颜色 → 能用的颜色：线在白纸上要看得见，表头的字在表头底色上要看得清楚；读不到的用预设
+export function slipStyleFrom(st) {
+  if (!st || typeof st !== 'object') return null;
+  const out = { ...DEFAULT_SLIP_STYLE };
+  if (isHex(st.line) && contrast(st.line, '#ffffff') >= 3) out.line = st.line;
+  if (isHex(st.headerBg) && contrast(st.headerBg, '#ffffff') < 3) out.headerBg = st.headerBg; // 表头底色要浅
+  if (isHex(st.headerText)) out.headerText = st.headerText;
+  if (contrast(out.headerText, out.headerBg) < 4.5) out.headerText = '#1a1a1a';
+  return isHex(st.line) || isHex(st.headerBg) || isHex(st.headerText) ? out : null;
 }
 
 // 呼叫 Worker：20 秒没回来就放弃；回传 Worker 原样的结果（还没对应到哪艘船的鱼）
@@ -230,10 +417,10 @@ export async function resumeQueue(onChange) {
   processQueue(onChange);
 }
 
-// 回传 { lines, meta }：每一行 + 单上的单号和日期
+// 回传 { lines, meta, raw }：每一行 + 单上的单号、日期、船号、颜色 + Worker 原样的结果（量格子用）
 export async function recognize(blob, items) {
   const raw = await recognizeRaw(blob, items);
-  return { lines: validateOcr(raw, items), meta: slipMeta(raw) };
+  return { lines: validateOcr(raw, items), meta: slipMeta(raw), raw };
 }
 
 // 识别结果 → 草稿（和手动开单同一种草稿，同一个开单页）
@@ -241,6 +428,8 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
   const d = await receipts.newDraft(boat, 'photo', photoId);
   if (meta.date) { d.date = meta.date; d.dateFromPhoto = true; }
   if (meta.no) { d.no = meta.no; d.noFromPhoto = true; }
+  d.slipStyle = meta.style || boat.slipStyle || null;
+  if (meta.writtenTotalCents != null) d.writtenTotalCents = meta.writtenTotalCents;
   for (const o of ocrLines) {
     const hist = o.item ? (await getPriceAsOf(boat.id, o.item.id, d.date))?.priceCents ?? null : null;
     const priceFromPhoto = hist == null && o.priceCents != null;
@@ -249,6 +438,7 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
       rawText: o.rawText || null, ocrItemId: o.item?.id ?? null, confidence: o.confidence, checked: false, priceFromPhoto,
       photoPriceCents: o.priceCents, // 单上写的单价：跟以前的价钱不同就标红（可能认错鱼，或价钱变了）
       parts: o.parts || null, partsMilli: o.partsMilli ?? null, // 篮子重量加起来跟数量不一样就标红
+      row: o.row ?? null, writtenAmountCents: o.writtenAmountCents ?? null,
     }));
   }
   return d;

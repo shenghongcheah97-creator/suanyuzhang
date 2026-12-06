@@ -374,3 +374,53 @@ small { font-size: .6em; font-weight: 700; }
 .tut-dots { display: flex; justify-content: center; gap: 10px; margin: 8px 0; }
 .tut-dots span { width: 12px; height: 12px; border-radius: 50%; background: var(--chip-2); }
 .tut-dots span.on { width: 32px; border-radius: 999px; background: var(--brand); }
+
+/* ───── 纸单表格（跟纸单一样：白纸、同样颜色的表头和格线）───── */
+.slip { background: #fff; color: #1a1a1a; border-radius: 10px; padding: 12px 8px 14px; box-shadow: var(--shadow); }
+.slip-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 8px; margin: 0 2px 10px; }
+.slip-right { text-align: right; display: flex; flex-direction: column; gap: 2px; }
+.slip-lab { font-size: 18px; color: #555; }
+.slip-field { font: inherit; font-size: 22px; font-weight: 800; color: #1a1a1a; background: none; border: 0; border-bottom: 2px dashed var(--slip-line); padding: 2px 4px; min-height: 44px; }
+.slip-field.boat { border-bottom-style: solid; display: inline-block; }
+.slip-field.no { color: #c0392b; }
+.slip-t { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.slip-t .c-n { width: 30px; } .slip-t .c-q { width: 52px; } .slip-t .c-p { width: 34px; } .slip-t .c-s { width: 30px; } .slip-t .c-a { width: 58px; } .slip-t .s-a { width: 30px; }
+.slip-t th { background: var(--slip-hbg); color: var(--slip-htext); border: 1.5px solid var(--slip-line); font-size: 17px; font-weight: 800; padding: 6px 0; }
+.slip-t td { border: 1.5px solid var(--slip-line); height: 54px; padding: 0; font-size: 21px; font-variant-numeric: tabular-nums; vertical-align: middle; }
+.slip-t td.n { text-align: center; font-size: 16px; color: #666; }
+.slip-t td.n .icon { width: 22px; height: 22px; color: #1f8a4c; stroke-width: 3; }
+.slip-t td.num { text-align: right; padding-right: 4px; }
+.slip-t td.sen { text-align: left; padding-left: 3px; font-size: 18px; }
+.slip-t td.name { padding: 0 4px; }
+.slip-t td.amt { background: #fff5c4; color: #0b3d91; font-weight: 900; }
+.cellbtn { display: block; width: 100%; height: 100%; min-height: 52px; font: inherit; color: inherit; text-align: inherit; background: none; border: 0; padding: 0; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.cellbtn:active { background: rgba(10, 94, 63, .12); }
+.slip-t td.name .cellbtn { text-align: left; line-height: 1.15; }
+.slip-t .fish { display: block; font-weight: 800; word-break: break-all; }
+.slip-t .parts { display: block; font-size: 15px; color: #8a8a8a; font-weight: 600; letter-spacing: -.5px; }
+.slip-t tr.red td:not(.amt) { background: #fde6e3; }
+.slip-t tr.yellow td:not(.amt) { background: #fff1cc; }
+.slip-t tr.copied td, .slip-t tr.copied td.amt { background: #ececea; color: #9a9a9a; }
+.slip-t tr.tot td { height: 60px; font-size: 24px; }
+.slip-t .tot-lab { text-align: right; padding-right: 10px; font-size: 20px; font-weight: 800; color: var(--slip-htext); background: var(--slip-hbg); }
+.slip-swatch { display: grid; grid-template-columns: 2fr 1fr 1fr; border: 1.5px solid var(--slip-line); border-radius: 4px; overflow: hidden; }
+.slip-swatch span { background: var(--slip-hbg); color: var(--slip-htext); font-size: 18px; font-weight: 800; text-align: center; padding: 6px 0; border-left: 1.5px solid var(--slip-line); }
+.slip-swatch span:first-child { border-left: 0; }
+.saved-head { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 8px 0 10px; }
+.saved-head .title { margin: 0; font-size: 26px; }
+.done-badge.small { width: 52px; height: 52px; margin: 0; flex: none; }
+.done-badge.small .icon { width: 32px; height: 32px; }
+
+/* ───── 照片上直接写金额 ───── */
+.seg { display: grid; grid-template-columns: 1fr 1fr; gap: 0; background: var(--chip); border-radius: 999px; padding: 4px; }
+.seg .btn { border: 0; border-radius: 999px; background: transparent; min-height: 56px; font-size: 22px; box-shadow: none; }
+.seg .btn.on { background: var(--surface); color: var(--brand-text); box-shadow: var(--shadow); }
+.ph-scroll { overflow-x: auto; border-radius: 10px; box-shadow: var(--shadow); background: #fff; }
+.ph-slip { position: relative; width: 100%; }
+.ph-slip.zoom { width: 190%; }
+.ph-slip img { width: 100%; display: block; }
+.ov { position: absolute; display: flex; align-items: center; justify-content: flex-end; gap: 2px; padding: 0 4px; font: inherit; font-weight: 900; line-height: 1; color: #c0161b; background: rgba(255, 255, 255, .82); border: 2px solid #c0161b; border-radius: 3px; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
+.ov .icon { width: 1em; height: 1em; stroke-width: 3; }
+.ov.copied { color: #8a8a8a; border-color: #b8b8b8; background: rgba(240, 240, 238, .85); }
+.ov.diff { color: #fff; background: #c0161b; }
+.ov.total { color: #0b3d91; border-color: #0b3d91; cursor: default; }

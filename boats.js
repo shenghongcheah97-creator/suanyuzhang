@@ -62,6 +62,12 @@ export function findBoatByText(list, text) {
   const hits = list.filter((b) => boatKey(b.code) === k || boatKey(b.name) === k);
   return hits.length === 1 ? hits[0] : null;
 }
+// 这艘船纸单的颜色（照片读到的会自动记住；auto=0 是她自己选的，照片不再盖过）
+export const setSlipStyle = (id, style) => db.updateRow('boats', id, (b) => {
+  if (JSON.stringify(b.slipStyle || null) === JSON.stringify(style || null)) return false;
+  b.slipStyle = style || null;
+});
+
 export const boatMatchesText = (b, text) => !!text && (boatKey(b.code) === boatKey(text) || boatKey(b.name) === boatKey(text));
 
 // 以前的示范渔船带了没意义的船号「A」：清掉，免得挡住拍照认船号

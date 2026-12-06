@@ -23,7 +23,7 @@ export async function newDraft(boat, source = 'manual', photoId = null) {
     draftId: crypto.randomUUID(), editingId: null,
     boatId: boat.id, boatName: boat.name,
     date: todayStr(), no: String(await nextReceiptNo(boat.id)),
-    lines: [], source, photoId, startedAt: Date.now(),
+    lines: [], source, photoId, startedAt: Date.now(), slipStyle: boat.slipStyle || null,
   };
 }
 
@@ -31,6 +31,7 @@ export function draftFromReceipt(r) {
   return {
     draftId: r.id, editingId: r.id, baseSeq: r.serverSeq ?? null, boatId: r.boatId, boatName: r.boatName,
     date: r.date, no: r.no, lines: structuredClone(r.lines), source: r.source, photoId: r.photoId || null, startedAt: Date.now(),
+    slipStyle: r.slipStyle || null, grid: r.grid || null, writtenTotalCents: r.writtenTotalCents ?? null,
   };
 }
 
@@ -52,13 +53,15 @@ export const clearDraft = () => db.delMeta('draft');
 export function lineState(l) {
   if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
   if (l.checked || !l.confidence) return '';
-  if (l.priceFromPhoto || priceDiffers(l) || partsDiffer(l)) return 'red'; // 单价是照片上读的 / 单上的价跟以前的不一样 / 篮子重量对不上
+  if (l.priceFromPhoto || priceDiffers(l) || partsDiffer(l) || writtenDiffers(l)) return 'red'; // 单价是照片上读的 / 单上的价跟以前的不一样 / 篮子重量对不上 / 单上写的金额不一样
   return l.confidence === 'low' ? 'red' : l.confidence === 'medium' ? 'yellow' : '';
 }
 export const priceDiffers = (l) => l.photoPriceCents != null && l.photoPriceCents !== l.priceCents;
 // 单上分开写的篮子重量（61-30）加起来跟数量不一样：多半是数量读错了
 export const partsDiffer = (l) => l.partsMilli != null && l.qtyMilli != null && l.partsMilli !== l.qtyMilli;
-const needsCheck = (l) => (l.confidence === 'low' || l.priceFromPhoto || priceDiffers(l) || partsDiffer(l)) && !l.checked;
+// 船家已经在单上写了金额，跟算出来的不一样（可能是谁算错了，或数量单价读错了）
+export const writtenDiffers = (l) => l.writtenAmountCents != null && l.qtyMilli > 0 && l.priceCents > 0 && l.writtenAmountCents !== lineAmount(l.qtyMilli, l.priceCents);
+const needsCheck = (l) => (l.confidence === 'low' || l.priceFromPhoto || priceDiffers(l) || partsDiffer(l) || writtenDiffers(l)) && !l.checked;
 
 // 保存前检查；返回白话中文错误列表（空 = 可以保存）
 export function validateDraft(d) {
@@ -102,7 +105,8 @@ export async function commit(d) {
     }
     Object.assign(row, {
       no, date: d.date, boatId: d.boatId, boatName: d.boatName, lines, totalCents,
-      photoId: d.photoId || null, source: d.source || 'manual', savedAt: db.stamp(),
+      photoId: d.photoId || null, source: d.source || 'manual', savedAt: db.stamp(), slipStyle: d.slipStyle || null,
+      grid: d.grid || null, writtenTotalCents: d.writtenTotalCents ?? null, // 照片上的格子位置（照片上写金额用）、单上写的总计
       editedAt: d.editingId ? Date.now() : null,
     });
     await db.putRow(t, 'receipts', row);
