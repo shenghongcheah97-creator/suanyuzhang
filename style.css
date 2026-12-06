@@ -424,3 +424,21 @@ small { font-size: .6em; font-weight: 700; }
 .ov.copied { color: #8a8a8a; border-color: #b8b8b8; background: rgba(240, 240, 238, .85); }
 .ov.diff { color: #fff; background: #c0161b; }
 .ov.total { color: #0b3d91; border-color: #0b3d91; cursor: default; }
+
+/* ───── 连续拍 ───── */
+.cam { position: fixed; inset: 0; z-index: 41; background: #000; color: #fff; }
+.cam-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.cam-frame { position: absolute; inset: 14% 6% 24%; border: 3px dashed rgba(255, 255, 255, .8); border-radius: 14px; display: flex; align-items: flex-start; justify-content: center; pointer-events: none; }
+.cam-frame span { margin-top: -18px; background: rgba(0, 0, 0, .55); padding: 4px 14px; border-radius: 999px; font-size: 18px; }
+.cam-top { position: absolute; top: 0; left: 0; right: 0; padding: calc(12px + env(safe-area-inset-top)) 14px 12px; display: flex; gap: 10px; align-items: center; justify-content: space-between; background: linear-gradient(rgba(0, 0, 0, .6), transparent); }
+.cam-count { font-size: 24px; font-weight: 800; text-shadow: 0 1px 3px #000; }
+.cam-torch { min-height: 52px; font-size: 20px; padding: 0 14px; flex: none; }
+.cam-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 16px 14px calc(16px + env(safe-area-inset-bottom)); display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; background: linear-gradient(transparent, rgba(0, 0, 0, .7)); }
+.cam-thumb { width: 64px; height: 84px; object-fit: cover; border-radius: 8px; border: 2px solid #fff; justify-self: start; background: #222; }
+.cam-thumb:not([src]) { visibility: hidden; }
+.cam-shutter { width: 92px; height: 92px; border-radius: 50%; background: #fff; border: 7px solid rgba(255, 255, 255, .45); background-clip: padding-box; box-shadow: 0 0 0 3px #fff; cursor: pointer; }
+.cam-shutter:active { transform: scale(.92); background: #ddd; }
+.cam-done { justify-self: end; min-height: 64px; font-size: 22px; padding: 0 18px; }
+.cam-flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
+.cam-flash.go { animation: camflash .25s ease-out; }
+@keyframes camflash { from { opacity: .85; } to { opacity: 0; } }

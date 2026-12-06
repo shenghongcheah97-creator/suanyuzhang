@@ -35,10 +35,11 @@ async function decode(file) {
 }
 
 // 长边缩到 1600px 以内，用 canvas 重画成 JPEG —— 重画后 EXIF（含拍照位置）全部去掉
+// file 也可以是正在播的相机画面（<video>，连续拍用）
 export async function compressImage(file, maxSide = 1600, quality = 0.85) { // 0.85：手写数字边缘清楚一点
-  const src = await decode(file);
-  const sw = src.width || src.naturalWidth;
-  const sh = src.height || src.naturalHeight;
+  const src = file instanceof HTMLVideoElement ? file : await decode(file);
+  const sw = src.videoWidth || src.width || src.naturalWidth;
+  const sh = src.videoHeight || src.height || src.naturalHeight;
   const scale = Math.min(1, maxSide / Math.max(sw, sh));
   const w = Math.max(1, Math.round(sw * scale));
   const h = Math.max(1, Math.round(sh * scale));

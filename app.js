@@ -26,7 +26,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 19; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 20; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -680,10 +680,71 @@ async function pageBatch(show) {
     h('div', { class: 'stack' },
       h('div', { class: 'hint photo-tip' }, '把单据放平，光线要够，拍到整张'),
       h('div', { class: 'row2' },
-        btn([icon('camera', 'mode-icon'), '拍一张'], async () => { const f = await pickFile('image/*', 'environment'); if (f) addFiles([f]); }, 'primary mode-big'),
+        btn([icon('camera', 'mode-icon'), '连续拍'], () => burstCamera(onQueueChange, async () => { const f = await pickFile('image/*', 'environment'); if (f) addFiles([f]); }), 'primary mode-big'),
         btn([icon('image', 'mode-icon'), '从相册选'], async () => addFiles(await pickFiles('image/*')), 'plain mode-big')),
       h('p', { class: 'big-text' }, queue.length ? `还有 ${queue.length} 张要核对` : '拍好的单会排在这里，一张张核对'),
       rows));
+}
+
+// ═════════ 连续拍 ═════════
+// App 里自己开相机：按一下拍一张，马上存进清单、开始认，不用每张都回到 App 再按「拍照」
+// 手机不给开相机（太旧 / 不允许）→ fallback() 用原来的一次拍一张
+async function burstCamera(onChange, fallback) {
+  if (!navigator.mediaDevices?.getUserMedia) return fallback();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 2560 }, height: { ideal: 1920 } } });
+  } catch (e) {
+    if (e?.name === 'NotAllowedError') await alertDialog('相机没有打开。要连续拍，请允许算鱼账用相机。现在先用一次拍一张。');
+    return fallback();
+  }
+  const track = stream.getVideoTracks()[0];
+  const video = h('video', { class: 'cam-video', autoplay: true, muted: true, playsinline: true });
+  video.srcObject = stream;
+  video.play().catch(() => {});
+  let count = 0;
+  let saving = Promise.resolve();
+  const countEl = h('div', { class: 'cam-count' }, '对准一张单，按下面的圆按钮');
+  const thumb = h('img', { class: 'cam-thumb', alt: '' });
+  const flash = h('div', { class: 'cam-flash' });
+  const shoot = () => {
+    if (!video.videoWidth) return;
+    const shot = ocr.compressImage(video); // 先把这一刻的画面画下来，存的时候可以继续拍
+    navigator.vibrate?.(40);
+    flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+    count += 1;
+    countEl.textContent = `已经拍了 ${count} 张`;
+    saving = saving.then(async () => {
+      try {
+        const img = await shot;
+        await ocr.addToQueue(await ocr.savePhoto(img));
+        if (thumb.src) URL.revokeObjectURL(thumb.src);
+        thumb.src = URL.createObjectURL(img.blob);
+        ocr.processQueue(onChange);
+      } catch (e) {
+        count -= 1;
+        countEl.textContent = `这张没存好，请再拍一次（已经拍了 ${count} 张）`;
+      }
+    });
+  };
+  let torchOn = false;
+  const torch = track.getCapabilities?.().torch
+    ? btn([icon('sun'), '开灯'], async () => {
+      torchOn = !torchOn;
+      await track.applyConstraints({ advanced: [{ torch: torchOn }] }).catch(() => {});
+      torch.lastChild.textContent = torchOn ? '关灯' : '开灯';
+    }, 'plain cam-torch')
+    : null;
+  const close = openLayer([h('div', { class: 'cam' },
+    video,
+    h('div', { class: 'cam-frame' }, h('span', null, '整张单放在框里')),
+    flash,
+    h('div', { class: 'cam-top' }, countEl, torch),
+    h('div', { class: 'cam-bottom' },
+      thumb,
+      h('button', { type: 'button', class: 'cam-shutter', 'aria-label': '拍这张', onclick: shoot }),
+      btn('拍好了', async () => { await saving; close(); }, 'primary cam-done')))],
+  { full: true, keep: true, onClose: () => { stream.getTracks().forEach((t) => t.stop()); if (thumb.src) URL.revokeObjectURL(thumb.src); onChange(); } });
 }
 
 // 看大图：可以放大，手机上也可以两指放大
