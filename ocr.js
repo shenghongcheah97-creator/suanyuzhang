@@ -237,7 +237,15 @@ export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) 
   if (Array.isArray(totalBox) && totalBox.length === 4) {
     const mid = ((totalBox[0] + totalBox[2]) / 2 / 1000) * H;
     const k = best.findIndex(([a, b]) => mid >= a - rowH * 0.3 && mid <= b + rowH * 0.3);
-    if (k >= 1) { total = best[k]; best = best.slice(0, k); }
+    if (k >= 1) {
+      const at = k >= best.length - 2 ? best.length - 1 : k; // 总计一定在最下面：落在倒数第二行，多半是差一行
+      total = best[at];
+      best = best.slice(0, at);
+    } else if (k < 0) {
+      const last = best[best.length - 1][1];
+      // 落在表格下面不远：总计格子就紧接在最后一行下面（识别给的位置常常偏低，压到签名那里）
+      if (mid > last && mid < last + rowH * 4) total = [last, last + rowH];
+    }
   }
 
   // 表头刚好跟一行一样高时会被算进来：最上面那格底色有颜色（比白纸暗，或明显偏某个颜色），就拿掉

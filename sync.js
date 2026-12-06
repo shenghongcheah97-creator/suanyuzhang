@@ -140,18 +140,51 @@ export async function testPush() {
 // 先存进这台手机的「待送出」，马上试着送；没网就等下次同步再送（同一个 id 云端不会重复）
 const FB_KEY = 'feedbackOutbox';
 export const feedbackOutbox = async () => (await db.getMeta(FB_KEY)) || [];
-export async function sendFeedback(fb) {
+// fb.files = [{ id, mime, data: ArrayBuffer }]：照片、视频切成小块先传，最后才送意见
+const FB_PART = 1_200_000; // 跟 worker.js 的一样
+const toB64 = (blob) => new Promise((res, rej) => {
+  const r = new FileReader();
+  r.onload = () => res(String(r.result).split(',')[1]);
+  r.onerror = () => rej(r.error);
+  r.readAsDataURL(blob);
+});
+async function sendOneFeedback(fb, onProgress) {
+  const files = fb.files || [];
+  const total = files.reduce((n, f) => n + Math.ceil(f.data.byteLength / FB_PART), 0);
+  let done = 0;
+  // shortcut: 重送时每一块都再传一次；常常断线才需要记住传到哪里
+  for (const f of files) {
+    for (let i = 0; i * FB_PART < f.data.byteLength; i++) {
+      const data = await toB64(new Blob([f.data.slice(i * FB_PART, (i + 1) * FB_PART)]));
+      await post('/feedback/part', { fbId: fb.id, fileId: f.id, part: i, data }, 60000);
+      onProgress?.(++done, total);
+    }
+  }
+  const meta = files.map((f) => ({ id: f.id, mime: f.mime, parts: Math.ceil(f.data.byteLength / FB_PART), bytes: f.data.byteLength }));
+  await post('/feedback/send', { ...fb, files: meta }, 20000);
+}
+// 拿回意见附的照片、视频（还没送出的直接用手机里的）
+export async function feedbackFile(f) {
+  if (f.data) return new Blob([f.data], { type: f.mime });
+  const parts = [];
+  for (let i = 0; i < f.parts; i++) {
+    const { data } = await post('/feedback/part/get', { fileId: f.id, part: i }, 60000);
+    parts.push(await (await fetch(`data:${f.mime};base64,${data}`)).blob());
+  }
+  return new Blob(parts, { type: f.mime });
+}
+export async function sendFeedback(fb, onProgress) {
   await db.setMeta(FB_KEY, [...(await feedbackOutbox()), fb]);
-  try { await flushFeedback(); } catch { /* 下次同步再送 */ }
+  try { await flushFeedback(onProgress); } catch { /* 下次同步再送 */ }
   return (await feedbackOutbox()).some((x) => x.id === fb.id) ? 'queued' : 'sent';
 }
 let fbBusy = null;
-export function flushFeedback() {
+export function flushFeedback(onProgress) {
   if (!fbBusy) {
     fbBusy = (async () => {
       for (const fb of await feedbackOutbox()) {
         try {
-          await post('/feedback/send', fb, 20000);
+          await sendOneFeedback(fb, onProgress);
         } catch (e) {
           if (e.code !== 'bad_request') throw e; // 没网之类：留着下次再送
         }

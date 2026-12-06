@@ -48,20 +48,18 @@ export const loadDraft = () => db.getMeta('draft');
 export const saveDraft = (d) => db.setMeta('draft', d);
 export const clearDraft = () => db.delMeta('draft');
 
-// 拍照单每行的颜色：red = 必须处理（没认出鱼名 / 识别把握低 / 缺数量或单价）；yellow = 可能不对；空 = 白底
-// 她点开核对过（checked）就不再要求
+// 拍照单每行的颜色：red = 算不出钱（没鱼名 / 缺数量或单价），一定要补；
+// yellow = 很可能看错（篮子重量加起来、或船家写的金额跟算的不一样），提醒一下但不挡保存；其他都白底（看错了点一下就能改）
 export function lineState(l) {
   if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
   if (l.checked || !l.confidence) return '';
-  if (l.priceFromPhoto || priceDiffers(l) || partsDiffer(l) || writtenDiffers(l)) return 'red'; // 单价是照片上读的 / 单上的价跟以前的不一样 / 篮子重量对不上 / 单上写的金额不一样
-  return l.confidence === 'low' ? 'red' : l.confidence === 'medium' ? 'yellow' : '';
+  return partsDiffer(l) || writtenDiffers(l) ? 'yellow' : '';
 }
 export const priceDiffers = (l) => l.photoPriceCents != null && l.photoPriceCents !== l.priceCents;
 // 单上分开写的篮子重量（61-30）加起来跟数量不一样：多半是数量读错了
 export const partsDiffer = (l) => l.partsMilli != null && l.qtyMilli != null && l.partsMilli !== l.qtyMilli;
 // 船家已经在单上写了金额，跟算出来的不一样（可能是谁算错了，或数量单价读错了）
 export const writtenDiffers = (l) => l.writtenAmountCents != null && l.qtyMilli > 0 && l.priceCents > 0 && l.writtenAmountCents !== lineAmount(l.qtyMilli, l.priceCents);
-const needsCheck = (l) => (l.confidence === 'low' || l.priceFromPhoto || priceDiffers(l) || partsDiffer(l) || writtenDiffers(l)) && !l.checked;
 
 // 保存前检查；返回白话中文错误列表（空 = 可以保存）
 export function validateDraft(d) {
@@ -73,7 +71,6 @@ export function validateDraft(d) {
     else if (!(l.qtyMilli > 0)) errs.push(`第 ${i + 1} 行「${l.itemName}」还没填数量`);
     else if (!(l.priceCents > 0)) errs.push(`第 ${i + 1} 行「${l.itemName}」还没填单价`);
     else if (!(lineAmount(l.qtyMilli, l.priceCents) > 0)) errs.push(`第 ${i + 1} 行「${l.itemName}」金额是 0，请检查`);
-    else if (needsCheck(l)) errs.push(`第 ${i + 1} 行「${l.itemName}」是红色的，请点开核对`);
   });
   return errs;
 }

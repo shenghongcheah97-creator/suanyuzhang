@@ -82,7 +82,7 @@ function build() {
     h('div', { class: 'sky-rain' }, h('i', { class: 'r1' }), h('i', { class: 'r2' })),
     h('div', { class: 'sky-sea' },
       wave('wv1', 48, 9, 50),
-      h('div', { class: 'boat' }, h('div', { class: 'boat-rock' },
+      h('div', { class: 'sky-boat' }, h('div', { class: 'boat-rock' },
         h('img', { class: 'boat-day', src: 'boat-day.svg', alt: '' }),
         h('img', { class: 'boat-night', src: 'boat-night.svg', alt: '' }))),
       wave('wv2', 64, 8, 40),
