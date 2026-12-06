@@ -373,7 +373,15 @@ function editQueue(fn) {
 export const getQueue = async () => (await db.getMeta(QKEY)) || [];
 export const addToQueue = (photoId, item) => editQueue((q) => (q.some((x) => x.photoId === photoId) ? q
   : [...q, item || { photoId, status: 'waiting', raw: null, error: null, addedAt: Date.now() }]));
+export const addManyToQueue = (items) => editQueue((q) => {
+  const has = new Set(q.map((x) => x.photoId));
+  return [...q, ...items.filter((x) => !has.has(x.photoId))];
+});
 export const removeFromQueue = (photoId) => editQueue((q) => q.filter((x) => x.photoId !== photoId));
+export const removeManyFromQueue = (ids) => {
+  const set = new Set(ids);
+  return editQueue((q) => q.filter((x) => !set.has(x.photoId)));
+};
 const setQueueItem = (photoId, patch) => editQueue((q) => q.map((x) => (x.photoId === photoId ? { ...x, ...patch } : x)));
 export const retryQueue = (photoId) => setQueueItem(photoId, { status: 'waiting', error: null, tries: 0 });
 

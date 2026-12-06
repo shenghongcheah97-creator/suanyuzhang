@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 26; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 27; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -52,8 +52,10 @@ const routes = [
 
 let routeSeq = 0;
 let prevHash = '';
+let multiSelecting = false; // 多选删除时暂停背景重画，避免勾一半被冲掉
 async function route() {
   const my = ++routeSeq;
+  multiSelecting = false;
   document.body.classList.toggle('at-home', (location.hash || '#/home') === '#/home');
   while (objectUrls.length) URL.revokeObjectURL(objectUrls.pop());
   const hash = location.hash || '#/home';
@@ -103,7 +105,44 @@ async function paintSyncBar() {
 }
 
 // 一次拍很多张：背景识别好一张，在待核对页就更新画面
-const onQueueChange = () => { if (location.hash === '#/batch' || location.hash === '#/home') route(); };
+const onQueueChange = () => { if (!multiSelecting && (location.hash === '#/batch' || location.hash === '#/home')) route(); };
+
+// 通用多选删除画面：支持全选、勾选多条、一次确认删除 + 顶部 5 秒撤销
+function openMultiDelete({ show, title, unit, items, getId, renderItem, card = false, action = '删除', onConfirm }) {
+  multiSelecting = true;
+  const picked = new Set();
+  const exit = () => { multiSelecting = false; route(); };
+  const paint = () => {
+    const allPicked = picked.size === items.length && items.length > 0;
+    const delBtn = btn([icon('trash'), `${action}选中的（${picked.size} ${unit}）`], async () => {
+      if (!picked.size) return;
+      const chosen = items.filter((x) => picked.has(getId(x)));
+      const done = await onConfirm(chosen);
+      if (done) { multiSelecting = false; route(); }
+    }, 'danger big');
+    delBtn.disabled = !picked.size;
+    show(
+      topBar(`${title}（已选 ${picked.size} ${unit}）`, exit),
+      h('div', { class: 'stack' },
+        h('div', { class: 'row2' },
+          btn(allPicked ? '取消全选' : '全选', () => {
+            if (allPicked) picked.clear(); else items.forEach((x) => picked.add(getId(x)));
+            paint();
+          }, 'plain'),
+          btn('取消', exit, 'plain')),
+        items.map((x) => {
+          const id = getId(x);
+          const on = picked.has(id);
+          const toggle = () => { on ? picked.delete(id) : picked.add(id); paint(); };
+          const box = h('span', { class: 'pick-box' + (on ? ' on' : '') }, on ? icon('check') : null);
+          return card
+            ? h('button', { type: 'button', class: 'pick-card stack' + (on ? ' on' : ''), onclick: toggle }, ...renderItem(x, box))
+            : h('button', { type: 'button', class: 'pick-row' + (on ? ' on' : ''), onclick: toggle }, box, ...renderItem(x));
+        })),
+      h('div', { class: 'bottom-bar' }, delBtn));
+  };
+  paint();
+}
 
 // ═════════ 启动 ═════════
 // ═════════ 天空：时段 + 天气 ═════════
@@ -679,18 +718,31 @@ async function pageBatch(show) {
     route();
   };
   const label = { waiting: '排队等认…', working: '正在认…', done: '认好了，请核对', failed: '认不出来，请手动输入' };
-  const rows = [];
-  for (const q of queue) {
-    const url = await photoUrl(q.photoId);
-    rows.push(h('div', { class: 'card stack' },
-      url ? h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(url) }, h('img', { src: url, class: 'thumb', alt: '单据照片' })) : null,
-      h('div', { class: 'hint' + (q.status === 'failed' ? ' red' : '') }, label[q.status] || ''),
-      q.error ? h('p', null, q.error) : null,
-      q.status === 'done' ? btn('核对这张', () => review(q), 'primary big') : null,
-      q.status === 'failed' ? btn([icon('pencil'), '对着照片手动输入'], () => review({ ...q, raw: null }), 'primary') : null,
-      q.status === 'failed' ? btn('再认一次', async () => { await ocr.retryQueue(q.photoId); ocr.processQueue(onQueueChange); route(); }, 'plain') : null,
-      btn('从清单拿掉', () => remove(q), 'danger-outline')));
-  }
+  const entries = [];
+  for (const q of queue) entries.push({ q, url: await photoUrl(q.photoId) });
+  const startMulti = () => openMultiDelete({
+    show, title: '多选拿掉', unit: '张', action: '拿掉', card: true,
+    items: entries, getId: (x) => x.q.photoId,
+    renderItem: ({ q, url }, box) => [
+      h('div', { class: 'pick-head' }, box, h('span', { class: 'grow' }, label[q.status] || '')),
+      url ? h('img', { src: url, class: 'thumb', alt: '单据照片' }) : null,
+    ],
+    onConfirm: async (chosen) => {
+      const ok = await confirmDialog({ title: `从清单拿掉选中的 ${chosen.length} 张照片？`, text: '照片还是会存在手机里，只是不用开单。', ok: '拿掉', danger: true });
+      if (!ok) return false;
+      await ocr.removeManyFromQueue(chosen.map((x) => x.q.photoId));
+      undoBar(`已拿掉 ${chosen.length} 张照片`, async () => { await ocr.addManyToQueue(chosen.map((x) => x.q)); route(); });
+      return true;
+    },
+  });
+  const rows = entries.map(({ q, url }) => h('div', { class: 'card stack' },
+    url ? h('button', { type: 'button', class: 'thumb-btn', onclick: () => showPhoto(url) }, h('img', { src: url, class: 'thumb', alt: '单据照片' })) : null,
+    h('div', { class: 'hint' + (q.status === 'failed' ? ' red' : '') }, label[q.status] || ''),
+    q.error ? h('p', null, q.error) : null,
+    q.status === 'done' ? btn('核对这张', () => review(q), 'primary big') : null,
+    q.status === 'failed' ? btn([icon('pencil'), '对着照片手动输入'], () => review({ ...q, raw: null }), 'primary') : null,
+    q.status === 'failed' ? btn('再认一次', async () => { await ocr.retryQueue(q.photoId); ocr.processQueue(onQueueChange); route(); }, 'plain') : null,
+    btn('从清单拿掉', () => remove(q), 'danger-outline')));
   show(
     topBar('一次拍很多张', () => go('#/home')),
     h('div', { class: 'stack' },
@@ -699,6 +751,7 @@ async function pageBatch(show) {
         btn([icon('camera', 'mode-icon'), '连续拍'], () => burstCamera(onQueueChange, async () => { const f = await pickFile('image/*', 'environment'); if (f) addFiles([f]); }), 'primary mode-big'),
         btn([icon('image', 'mode-icon'), '从相册选'], async () => addFiles(await pickFiles('image/*')), 'plain mode-big')),
       h('p', { class: 'big-text' }, queue.length ? `还有 ${queue.length} 张要核对` : '拍好的单会排在这里，一张张核对'),
+      queue.length > 1 ? btn([icon('trash'), '多选拿掉'], startMulti, 'danger-outline') : null,
       rows));
 }
 
@@ -1471,6 +1524,28 @@ async function pageRecords(show) {
   const list = all.filter((r) => (!state.recBoat || r.boatId === state.recBoat) && monthOf(r.date) === state.recMonth);
   const total = list.reduce((s, r) => s + r.totalCents, 0);
   const boatName = state.recBoat ? boatList.find((b) => b.id === state.recBoat)?.name ?? '' : '全部渔船';
+  const startMulti = () => openMultiDelete({
+    show, title: '多选删除单据', unit: '张', items: list, getId: (r) => r.id,
+    renderItem: (r) => [
+      h('div', { class: 'grow' },
+        h('div', { class: 'rec-boat' }, r.boatName),
+        h('div', { class: 'rec-sub' }, `${formatDateCN(r.date)}　单号 ${r.no || '（没填）'}`)),
+      h('div', { class: 'rec-amt' }, h('small', null, 'RM'), formatRM(r.totalCents)),
+    ],
+    onConfirm: async (chosen) => {
+      const ok = await confirmDialog({ title: `删除选中的 ${chosen.length} 张单？`, text: '删掉的单会在回收站留 30 天，可以还原。', ok: '删除', danger: true });
+      if (!ok) return false;
+      try {
+        const cur = await receipts.loadDraft();
+        for (const r of chosen) {
+          await receipts.deleteReceipt(r.id);
+          if (cur?.editingId === r.id) await receipts.clearDraft();
+        }
+        undoBar(`已删除 ${chosen.length} 张单`, async () => { for (const r of chosen) await receipts.restoreReceipt(r.id); route(); });
+        return true;
+      } catch (e) { showError(e); return false; }
+    },
+  });
   show(
     topBar('看记录', () => go('#/home')),
     h('div', { class: 'stack' },
@@ -1480,6 +1555,7 @@ async function pageRecords(show) {
       }, 'plain'),
       monthBar(state.recMonth, (v) => { state.recMonth = v; route(); })),
     h('div', { class: 'summary-card flat' }, h('div', { class: 'sum-label' }, `${list.length} 张单，总共`), h('div', { class: 'sum-big' }, h('small', null, 'RM '), formatRM(total))),
+    !readOnly() && list.length > 1 ? h('div', { style: 'margin-bottom:12px' }, btn([icon('trash'), '多选删除'], startMulti, 'danger-outline')) : null,
     list.length ? h('div', { class: 'stack' }, list.map((r) => recordCard(r, dup.has(r.id)))) : h('p', { class: 'big-text' }, '这个月没有单。'),
     h('div', { class: 'stack footer-actions' },
       btn([icon('trash'), '回收站'], () => go('#/trash'), 'plain'),
@@ -1600,14 +1676,39 @@ async function pageTrash(show) {
 async function pageBoats(show) {
   const list = await boats.listBoats(true);
   const move = async (id, dir) => { try { await boats.moveBoat(id, dir); route(); } catch (e) { showError(e); } };
+  const addBoatBtn = btn([icon('plus'), '新增渔船'], async () => {
+    const name = await textPrompt({ title: '新渔船叫什么名字？', placeholder: '例如：渔船 B' });
+    if (!name) return;
+    try { await boats.addBoat(name); toast('已新增'); route(); } catch (e) { showError(e); }
+  }, 'primary');
+  const startMulti = () => openMultiDelete({
+    show, title: '多选删除渔船', unit: '艘', items: list, getId: (b) => b.id,
+    renderItem: (b) => [
+      h('span', { class: 'grow mgr-info' }, h('span', { class: 'mgr-title' }, b.name), b.active ? null : h('span', { class: 'tag red' }, '已停用')),
+    ],
+    onConfirm: async (chosen) => {
+      const ids = new Set(chosen.map((b) => b.id));
+      const n = (await receipts.listReceipts()).filter((r) => ids.has(r.boatId)).length;
+      const text = n
+        ? `选中的船共有 ${n} 张旧单。删掉船后旧单都还在（看记录 → 全部渔船 里还能看），以后不会再看到这些船。`
+        : '选中的船都没有开过单，删掉后不会再出现。';
+      const ok = await confirmDialog({ title: `删除选中的 ${chosen.length} 艘船？`, text, ok: '删除', danger: true });
+      if (!ok) return false;
+      try {
+        const cur = await receipts.loadDraft();
+        for (const b of chosen) {
+          await boats.deleteBoat(b.id);
+          if (cur?.boatId === b.id) await receipts.clearDraft();
+        }
+        undoBar(`已删除 ${chosen.length} 艘船`, async () => { for (const b of chosen) await boats.restoreBoat(b.id); route(); });
+        return true;
+      } catch (e) { showError(e); return false; }
+    },
+  });
   show(
     topBar('渔船管理', () => go('#/home')),
     h('div', { class: 'stack' },
-      btn([icon('plus'), '新增渔船'], async () => {
-        const name = await textPrompt({ title: '新渔船叫什么名字？', placeholder: '例如：渔船 B' });
-        if (!name) return;
-        try { await boats.addBoat(name); toast('已新增'); route(); } catch (e) { showError(e); }
-      }, 'primary'),
+      list.length > 1 ? h('div', { class: 'row2' }, addBoatBtn, btn([icon('trash'), '多选删除'], startMulti, 'danger-outline')) : addBoatBtn,
       list.length ? null : h('p', { class: 'big-text' }, '还没有渔船。'),
       list.map((b, i) => h('div', { class: 'mgr-row' },
         btn([
@@ -1690,11 +1791,33 @@ async function pageBoat(show, id) {
           try { await boats.setBoatCode(id, v); toast('好了'); route(); } catch (e) { showError(e); }
         }, 'plain')),
       h('h2', { class: 'sec' }, `鱼名（${items.length} 个）`),
-      btn([icon('plus'), '新鱼名'], async () => {
-        const name = await textPrompt({ title: '新鱼名叫什么？' });
-        if (!name) return;
-        try { await boats.addItem(id, name); toast('已新增'); route(); } catch (e) { showError(e); }
-      }, 'primary'),
+      (() => {
+        const addBtn = btn([icon('plus'), '新鱼名'], async () => {
+          const name = await textPrompt({ title: '新鱼名叫什么？' });
+          if (!name) return;
+          try { await boats.addItem(id, name); toast('已新增'); route(); } catch (e) { showError(e); }
+        }, 'primary');
+        if (items.length <= 1) return addBtn;
+        const startMulti = () => openMultiDelete({
+          show, title: '多选删除鱼名', unit: '个', items, getId: (it) => it.id,
+          renderItem: (it) => {
+            const pr = priceMap.get(it.id);
+            return [h('span', { class: 'grow mgr-info' },
+              h('span', { class: 'mgr-top' }, h('span', { class: 'mgr-title' }, it.name), it.active ? null : h('span', { class: 'tag red' }, '已停用')),
+              h('span', { class: 'mgr-sub' }, pr ? `RM ${formatRM(pr.priceCents)}` : '还没有价钱'))];
+          },
+          onConfirm: async (chosen) => {
+            const ok = await confirmDialog({ title: `删除选中的 ${chosen.length} 个鱼名？`, text: '删掉后开单时不会再出现，以前开过的单不受影响。', ok: '删除', danger: true });
+            if (!ok) return false;
+            try {
+              for (const it of chosen) await boats.deleteItem(it.id);
+              undoBar(`已删除 ${chosen.length} 个鱼名`, async () => { for (const it of chosen) await boats.restoreItem(it.id); route(); });
+              return true;
+            } catch (e) { showError(e); return false; }
+          },
+        });
+        return h('div', { class: 'row2' }, addBtn, btn([icon('trash'), '多选删除'], startMulti, 'danger-outline'));
+      })(),
       items.map((it, i) => {
         const pr = priceMap.get(it.id);
         return h('div', { class: 'mgr-row' },
