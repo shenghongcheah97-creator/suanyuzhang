@@ -214,8 +214,8 @@ body:not(.at-home) .sky-sun { margin-right: -40px; }
 .boat { position: absolute; left: 100%; bottom: 52px; width: 52px; animation: boat-sail 60s linear infinite; animation-delay: -20s; }
 .boat-rock { transform-origin: 50% 90%; animation: boat-rock 3s ease-in-out infinite alternate; }
 .boat img { width: 100%; }
-.boat-night, :root[data-theme="night"] .boat-day { display: none; }
-:root[data-theme="night"] .boat-night { display: block; }
+.sky .boat-night, :root[data-theme="night"] .sky .boat-day { display: none; } /* 要比 .sky img 优先，不然两艘船叠在一起 */
+:root[data-theme="night"] .sky .boat-night { display: block; }
 :root:is([data-weather="heavy"], [data-weather="storm"]) .boat-rock { animation: boat-rock-hard 1.4s ease-in-out infinite alternate; }
 @keyframes boat-sail { from { transform: translateX(20px); } to { transform: translateX(calc(-100vw - 80px)); } }
 @keyframes boat-rock { from { transform: translateY(-2px) rotate(-4deg); } to { transform: translateY(4px) rotate(4deg); } }

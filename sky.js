@@ -23,7 +23,6 @@ export function phaseOf(d = new Date(), sunrise, sunset) {
 // 天气代码（WMO）→ 画面用的几种；precipitation 是这一小时的雨量（毫米）
 export function weatherKind(code, rain) {
   if (!Number.isInteger(code)) return 'clear';
-  if (code >= 95) return 'storm';
   let k = 'clear';
   if (code === 1) k = 'clear';
   else if (code === 2) k = 'few';
@@ -31,9 +30,12 @@ export function weatherKind(code, rain) {
   else if ((code >= 51 && code <= 57) || code === 61 || code === 80) k = 'drizzle';
   else if (code === 63 || code === 66 || code === 81) k = 'rain';
   else if (code === 65 || code === 67 || code === 82) k = 'heavy';
-  if (typeof rain === 'number') { // 雨量比代码准：热带的雨常常代码说小，其实很大
-    if (rain >= 7.6) k = 'heavy';
-    else if (rain >= 2.5 && (k === 'drizzle' || k === 'cloudy')) k = 'rain';
+  else if (code >= 95) k = 'storm';
+  // 有雨量就看雨量（毫米 / 小时），比代码准：代码常常只是「可能有阵雨」，其实没下
+  if (typeof rain === 'number' && (code >= 51 || rain >= 0.5)) {
+    if (rain < 0.5) return 'cloudy'; // 说有雨但几乎没有：只画阴天
+    if (code >= 95) return 'storm';
+    return rain >= 7.6 ? 'heavy' : rain >= 2.5 ? 'rain' : 'drizzle';
   }
   return k;
 }
