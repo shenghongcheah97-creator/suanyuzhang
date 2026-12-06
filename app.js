@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 28; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 29; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -79,8 +79,13 @@ function startRouter() {
     // 背景同步完：只更新主页的状态点和黄色提示条，绝不重画她正在用的页面（开单页打一半不会被冲掉）
     window.addEventListener('sync-status', () => {
       paintSyncBar();
-      if (location.hash === '#/home' && !busyNow()) route();
+      if (location.hash === '#/home') laterIfBusy(route);
     });
+    // 她用完选单、对话框、打完字：补上刚才没画的更新
+    const catchUp = () => setTimeout(() => { if (pendingRefresh && !busyNow()) { pendingRefresh = null; route(); } }, 0);
+    window.addEventListener('layer-closed', catchUp);
+    document.addEventListener('focusout', catchUp);
+    window.addEventListener('hashchange', () => { pendingRefresh = null; });
     // 登录凭证失效（例如在别处登出了）：回到登录画面，用同一个帐号再登录
     window.addEventListener('need-login', () => { toast('请重新登录', 'error'); showLogin(); });
     routerStarted = true;
@@ -105,9 +110,11 @@ async function paintSyncBar() {
 }
 
 // 一次拍很多张：背景识别好一张，在待核对页就更新画面
-const onQueueChange = () => { if (!multiSelecting && !busyNow() && (location.hash === '#/batch' || location.hash === '#/home')) route(); };
+const onQueueChange = () => { if (!multiSelecting && (location.hash === '#/batch' || location.hash === '#/home')) laterIfBusy(route); };
 // 她正在用（开着选单、对话框，或正在打字）：背景不要重画，免得画面跳掉
 const busyNow = () => !!document.querySelector('.layer') || !!document.activeElement?.matches?.('input, textarea');
+let pendingRefresh = null; // 背景有更新但她正在用，等她用完再画
+const laterIfBusy = (fn) => { if (busyNow()) pendingRefresh = fn; else fn(); };
 
 // 通用多选删除画面：支持全选、勾选多条、一次确认删除 + 顶部 5 秒撤销
 function openMultiDelete({ show, title, unit, items, getId, renderItem, card = false, action = '删除', onConfirm }) {

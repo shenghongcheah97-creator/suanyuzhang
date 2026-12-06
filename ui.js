@@ -106,6 +106,7 @@ export function openLayer(content, { onClose, full = false, keep = false } = {})
     el.remove();
     if (!layers.length) document.body.classList.remove('noscroll');
     onClose?.();
+    window.dispatchEvent(new CustomEvent('layer-closed'));
   };
   el._close = close;
   el._keep = keep;
@@ -281,11 +282,16 @@ export function undoBar(text, onUndo, seconds = 5) {
     clearInterval(timer);
     bar.remove();
     document.body.classList.remove('has-undo');
+    window.removeEventListener('hashchange', onNav);
     if (undoNow === end) undoNow = null;
   };
   // 放在最下面：有固定的按钮条（例如「确认保存」）就放在它上面，不挡按钮；页面下面多留空位，最后几项可以滑上来
   const place = () => { const bb = document.querySelector('.bottom-bar'); bar.style.bottom = bb ? `${bb.offsetHeight + 10}px` : ''; };
   const timer = setInterval(() => { left--; left <= 0 ? end() : (paint(), place()); }, 1000);
+  // 换到别的页面就收起来（删了马上跳回列表的那一次不算）
+  const born = Date.now();
+  const onNav = () => { if (Date.now() - born > 1500) end(); };
+  window.addEventListener('hashchange', onNav);
   b.addEventListener('click', async () => {
     end();
     try { await onUndo(); toast('已撤销'); } catch (e) { showError(e); }

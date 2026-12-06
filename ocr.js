@@ -234,18 +234,32 @@ export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) 
 
   // 总计格子：识别给的总计位置落在哪一格，那一格（和它下面的）就不是行
   let total = null;
+  let lastBand = false; // 总计是不是拿表格最后一格当的
   if (Array.isArray(totalBox) && totalBox.length === 4) {
     const mid = ((totalBox[0] + totalBox[2]) / 2 / 1000) * H;
-    const k = best.findIndex(([a, b]) => mid >= a - rowH * 0.3 && mid <= b + rowH * 0.3);
+    let k = best.findIndex(([a, b]) => mid >= a && mid <= b); // 先找刚好包住的那一格，找不到才放宽一点
+    if (k < 0) k = best.findIndex(([a, b]) => mid >= a - rowH * 0.3 && mid <= b + rowH * 0.3);
     if (k >= 1) {
-      const at = k >= best.length - 2 ? best.length - 1 : k; // 总计一定在最下面：落在倒数第二行，多半是差一行
+      const at = k >= best.length - 3 ? best.length - 1 : k; // 总计一定在最下面：落在最后三格，多半是差一两行（下面再用数量栏的线确认）
+      lastBand = at === best.length - 1;
       total = best[at];
       best = best.slice(0, at);
     } else if (k < 0) {
       const last = best[best.length - 1][1];
       // 落在表格下面不远：总计格子就紧接在最后一行下面（识别给的位置常常偏低，压到签名那里）
-      if (mid > last && mid < last + rowH * 4) total = [last, last + rowH];
+      if (mid > last && mid < last + rowH * 4) {
+        // 最后一格的底线没有横过数量栏 = 它本身就是总计格子
+        const lastIsTotal = Array.isArray(qtyCol) && qtyCol.length === 2 && qtyCol[0] < qtyCol[1] && !qtyLineAt(bmp, W, H, qtyCol, last, rowH);
+        total = lastIsTotal ? best.pop() : [last, last + rowH];
+      }
     }
+  }
+
+  // 总计格子跟最后一行一样高、分不清：看「数量」那一栏 —— 表格每一行的底线都横过数量栏，
+  // 总计格子只在右边，它的底线不会横过数量栏。底线横过数量栏 = 这一格其实是最后一行，总计在它下面
+  if (lastBand && Array.isArray(qtyCol) && qtyCol.length === 2 && qtyCol[0] < qtyCol[1] && qtyLineAt(bmp, W, H, qtyCol, total[1], rowH)) {
+    best.push(total);
+    total = [total[1], total[1] + rowH];
   }
 
   // 表头刚好跟一行一样高时会被算进来：最上面那格底色有颜色（比白纸暗，或明显偏某个颜色），就拿掉
@@ -298,6 +312,30 @@ export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) 
     total: total ? [n(total[0], H), n(x0, W), n(total[1], H), n(x1, W)] : (totalBox || null),
     inked,
   };
+}
+
+// 数量栏在 y 这一排附近有没有横的格线（中间 76%，不看左右的竖线）
+function qtyLineAt(bmp, W, H, qtyCol, y, rowH) {
+  const qx = Math.round((qtyCol[0] / 1000) * W), qw = Math.max(12, Math.round(((qtyCol[1] - qtyCol[0]) / 1000) * W));
+  const x0 = qx + Math.round(qw * 0.12), w = Math.max(6, Math.round(qw * 0.76));
+  const y0 = Math.max(0, Math.round(y - rowH * 0.45)), h = Math.min(H - y0, Math.round(rowH * 0.9));
+  if (h < 6) return false;
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const g = cv.getContext('2d', { willReadFrequently: true });
+  g.drawImage(bmp, x0, y0, w, h, 0, 0, w, h);
+  const px = g.getImageData(0, 0, w, h).data;
+  const lum = (i) => 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  const all = [];
+  for (let i = 0; i < px.length; i += 4) all.push(lum(i));
+  const paper = [...all].sort((a, b) => a - b)[Math.floor(all.length * 0.9)];
+  const near = Math.max(2, Math.round(rowH * 0.15)), mid = y - y0;
+  for (let r = Math.max(0, Math.round(mid - near)); r <= Math.min(h - 1, Math.round(mid + near)); r++) {
+    let dark = 0;
+    for (let x = 0; x < w; x++) if (all[r * w + x] < paper * 0.7) dark++;
+    if (dark / w >= 0.5) return true;
+  }
+  return false;
 }
 
 // 拍照单：量好照片上的格子（给「照片上写金额」用），顺便用数量格有没有字改正行号
@@ -419,6 +457,7 @@ export async function processQueue(onChange) {
         const tries = (next.tries || 0) + 1;
         const busy = !e.userMessage && tries < 3; // 有白话原因的（例如今天次数用完）不再试
         await setQueueItem(next.photoId, busy ? { status: 'waiting', tries } : { status: 'failed', error: e.userMessage || null, tries });
+        if (e.code === 'google_quota' || e.code === 'quota') { onChange?.(); break; } // 次数用完：其他的先排着，不要一张张都失败
         if (busy) await new Promise((r) => setTimeout(r, 15000)); // 等一下再认
       }
       onChange?.();
