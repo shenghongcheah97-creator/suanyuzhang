@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 31; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 32; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -185,7 +185,7 @@ async function weatherPlace() {
   return p || saved;
 }
 async function refreshWeather(force = false) {
-  if (!force && weather && Date.now() - weather.at < 20 * 60000) return;
+  if (!force && weather && Date.now() - weather.at < 10 * 60000) return; // 雨来得快，10 分钟看一次
   if (!state.settings?.session || !navigator.onLine) return;
   try {
     const w = await sync.post('/weather', (await weatherPlace()) || {}, 15000);
@@ -2082,6 +2082,8 @@ async function pageSettings(show) {
     return section('天气',
       h('p', null, '背景的天空会照你所在地方现在的天气：晴天、多云、小雨、下雨、暴雨、打雷。'),
       h('p', null, w ? `现在：${WEATHER_NAMES[weatherKind(w.code, w.rain)]}${w.temp != null ? ` ${Math.round(w.temp)}°` : ''}（${where[w.src] || ''}）` : '现在：还没拿到天气（要有网络）'),
+      // RainViewer 免费使用的条件：要注明资料来源并附连结
+      h('p', null, '下雨资料来自雷达：', h('a', { href: 'https://www.rainviewer.com/', target: '_blank', rel: 'noopener' }, 'RainViewer')),
       s.weatherGeo
         ? btn('不用手机定位', async () => { await db.saveSettings({ weatherGeo: null }); await refreshSettings(); await refreshWeather(true); route(); }, 'plain')
         : btn([icon('cloud'), '用手机定位（天气更准）'], async () => {

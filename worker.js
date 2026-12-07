@@ -700,13 +700,109 @@ export function cleanWeather(d) {
 async function weatherRoute(env, body, fam, now, request) {
   const p = weatherPlace(body, request?.cf);
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&current=weather_code,temperature_2m,precipitation,cloud_cover&minutely_15=weather_code,precipitation&past_minutely_15=4&forecast_minutely_15=1&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
-  let w = null;
-  try {
-    const res = await fetch(url, { cf: { cacheTtl: 900, cacheEverything: true } });
-    if (res.ok) w = cleanWeather(await res.json());
-  } catch { /* 拿不到就算了 */ }
+  const model = (async () => {
+    try {
+      const res = await fetch(url, { cf: { cacheTtl: 900, cacheEverything: true } });
+      return res.ok ? cleanWeather(await res.json()) : null;
+    } catch { return null; } // 拿不到就算了
+  })();
+  const [w, r] = await Promise.all([model, radarAt(p.lat, p.lon, now)]);
   if (!w) return [502, { error: 'weather' }];
-  return [200, { ...w, src: p.src }];
+  return [200, { ...withRadar(w, r), src: p.src }];
+}
+
+// ───────── 雨量雷达（RainViewer：个人用免费、不用 key，要在 App 里注明来源） ─────────
+// 天气模型常常跟不上真的雨（外面暴雨，模型还说毛毛雨）；雷达是现在真的看到的雨，每 10 分钟一张
+// 免费版只给「Universal Blue」配色的格子图，按颜色反查 dBZ（雷达回波强度）；第 i 个颜色 = 15 + i dBZ
+const RADAR_COLORS = ('88ddee 6cd1eb 51c5e8 36bae5 1baee2 00a3e0 009ad5 0091ca 0088bf 007fb4 0077aa 0070a3 00699c 006295 005b8e 005588 005180 004e78 004a70 004768 '
+  + 'ffee00 ffe000 ffd200 ffc500 ffb700 ffaa00 ff9f00 ff9500 ff8b00 ff8100 ff4400 f23600 e62800 d91b00 cd0d00 c10000 a80000 8f0000 760000 5d0000 '
+  + 'ffaaff ff9fff ff95ff ff8bff ff81ff ff77ff ff6cff ff62ff ff58ff ff4eff ffffff').split(' ').map((s) => parseInt(s, 16));
+
+export function colorToDbz(r, g, b, a) {
+  if (a < 255) return 0; // 半透明的是 15 dBZ 以下，等于没下
+  let best = 0, bestD = Infinity;
+  RADAR_COLORS.forEach((n, i) => {
+    const d = (r - (n >> 16)) ** 2 + (g - ((n >> 8) & 255)) ** 2 + (b - (n & 255)) ** 2;
+    if (d < bestD) { bestD = d; best = 15 + i; }
+  });
+  return best;
+}
+
+// dBZ → 每小时几毫米；马来西亚是热带对流雨，用热带公式（Rosenfeld：Z = 250·R^1.2），一般公式会把暴雨算成普通雨
+export function dbzToRain(dbz) {
+  return dbz < 15 ? 0 : Math.round(((10 ** (dbz / 10)) / 250) ** (1 / 1.2) * 10) / 10;
+}
+
+// 只解 8 位 RGBA、不交错的 PNG（RainViewer 的格子图就是这种），别的格式回 null
+export async function pngPixels(buf) {
+  const u8 = new Uint8Array(buf), v = new DataView(buf);
+  let p = 8, w = 0, h = 0;
+  const idat = [];
+  while (p + 8 <= u8.length) {
+    const len = v.getUint32(p), type = String.fromCharCode(...u8.subarray(p + 4, p + 8));
+    if (type === 'IHDR') {
+      w = v.getUint32(p + 8); h = v.getUint32(p + 12);
+      if (u8[p + 16] !== 8 || u8[p + 17] !== 6 || u8[p + 20] !== 0 || w > 512 || h > 512) return null;
+    } else if (type === 'IDAT') idat.push(u8.subarray(p + 8, p + 8 + len));
+    else if (type === 'IEND') break;
+    p += 12 + len;
+  }
+  if (!w || !idat.length) return null;
+  const raw = new Uint8Array(await new Response(new Blob(idat).stream().pipeThrough(new DecompressionStream('deflate'))).arrayBuffer());
+  const stride = w * 4, px = new Uint8Array(stride * h);
+  if (raw.length < (stride + 1) * h) return null;
+  for (let y = 0; y < h; y++) {
+    const f = raw[y * (stride + 1)], src = y * (stride + 1) + 1, row = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= 4 ? px[row + x - 4] : 0, b = y ? px[row - stride + x] : 0, c = x >= 4 && y ? px[row - stride + x - 4] : 0;
+      let val = raw[src + x];
+      if (f === 1) val += a;
+      else if (f === 2) val += b;
+      else if (f === 3) val += (a + b) >> 1;
+      else if (f === 4) { const q = a + b - c, pa = Math.abs(q - a), pb = Math.abs(q - b), pc = Math.abs(q - c); val += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; }
+      px[row + x] = val;
+    }
+  }
+  return { w, h, px };
+}
+
+// 那个点附近 ±2 格（约 2.5 公里；位置本来就只到 0.1 度）里最强的回波
+export function radarDbz(img, x0, y0) {
+  let dbz = 0;
+  for (let y = Math.max(0, y0 - 2); y <= Math.min(img.h - 1, y0 + 2); y++) {
+    for (let x = Math.max(0, x0 - 2); x <= Math.min(img.w - 1, x0 + 2); x++) {
+      const i = (y * img.w + x) * 4;
+      dbz = Math.max(dbz, colorToDbz(img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]));
+    }
+  }
+  return dbz;
+}
+
+// shortcut: 没有雷达覆盖的地方也会当成「没下雨」；马来西亚有覆盖，要给外国用再查 RainViewer 的覆盖范围
+async function radarAt(lat, lon, now) {
+  try {
+    const maps = await (await fetch('https://api.rainviewer.com/public/weather-maps.json', { cf: { cacheTtl: 120, cacheEverything: true } })).json();
+    const last = maps?.radar?.past?.at(-1);
+    if (!last?.path || now / 1000 - last.time > 30 * 60) return null; // 雷达图太旧就不用
+    const z = 7, n = 2 ** z; // 免费版最多放大到 7（一格约 1.2 公里）
+    const xf = ((lon + 180) / 360) * n, yf = ((1 - Math.asinh(Math.tan((lat * Math.PI) / 180)) / Math.PI) / 2) * n;
+    const tx = Math.floor(xf), ty = Math.floor(yf);
+    const res = await fetch(`${maps.host}${last.path}/256/${z}/${tx}/${ty}/2/0_0.png`, { cf: { cacheTtl: 600, cacheEverything: true } });
+    if (!res.ok) return null;
+    const img = await pngPixels(await res.arrayBuffer());
+    if (!img) return null;
+    const dbz = radarDbz(img, Math.floor((xf - tx) * img.w), Math.floor((yf - ty) * img.h));
+    return { dbz, rain: dbzToRain(dbz) };
+  } catch { return null; }
+}
+
+// 有雷达：雨量照雷达；很强的回波当打雷；模型说打雷但附近没有大雨，就不画打雷
+export function withRadar(w, r) {
+  if (!w || !r) return w;
+  let code = w.code;
+  if (r.dbz >= 50) code = 95;
+  else if (code >= 95 && r.dbz < 35) code = 3;
+  return { ...w, code, rain: r.rain };
 }
 
 // ───────── 识别 ─────────

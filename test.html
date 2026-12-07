@@ -585,6 +585,12 @@ check('过去一小时打过雷就算打雷，雨量看最近半小时', [worker
   current: { time: '2026-12-07T18:15', interval: 900, weather_code: 80, temperature_2m: 26.8, precipitation: 0.35, cloud_cover: 98 },
   minutely_15: { time: ['2026-12-07T17:15', '2026-12-07T17:30', '2026-12-07T17:45', '2026-12-07T18:00', '2026-12-07T18:15'], weather_code: [95, 95, 81, 81, 80], precipitation: [0.65, 0.65, 0.65, 0.65, 0.35] } })].map((w) => [w.code, w.rain, sky.weatherKind(w.code, w.rain)]),
   [[95, 2.6, 'storm']]);
+// 雷达：颜色（RainViewer Universal Blue）→ dBZ → 每小时雨量（热带公式）；2026-12-07 Setapak 暴雨时附近是 35 dBZ
+check('雷达颜色换回波强度', [worker.colorToDbz(0x00, 0x51, 0x80, 255), worker.colorToDbz(0xff, 0xe0, 0, 255), worker.colorToDbz(0xda, 0xcc, 0x93, 0xb4), worker.colorToDbz(0xc1, 0, 0, 255)], [31, 36, 0, 50]);
+check('回波强度换雨量，35 dBZ 是暴雨', [10, 20, 25, 30, 35, 50].map((d) => sky.weatherKind(55, worker.dbzToRain(d))), ['cloudy', 'drizzle', 'drizzle', 'rain', 'heavy', 'heavy']);
+check('有雷达就照雷达：模型说毛毛雨但雷达暴雨、模型说打雷但雷达只有小雨、雷达没雨、很强回波、没有雷达',
+  [worker.withRadar({ code: 55, rain: 1.2 }, { dbz: 35, rain: 8.3 }), worker.withRadar({ code: 95, rain: 3 }, { dbz: 20, rain: 0.5 }), worker.withRadar({ code: 55, rain: 1.2 }, { dbz: 0, rain: 0 }), worker.withRadar({ code: 3, rain: 0 }, { dbz: 52, rain: 30 }), worker.withRadar({ code: 2, rain: 0 }, null)].map((w) => sky.weatherKind(w.code, w.rain)),
+  ['heavy', 'drizzle', 'cloudy', 'storm', 'few']);
 check('晚上 9 点到半夜 4:59 提醒休息', [calc.isRestTime(at(20, 59)), calc.isRestTime(at(21)), calc.isRestTime(at(2)), calc.isRestTime(at(5))], [false, true, true, false]);
 check('过了半夜还算前一晚（同一晚只提醒一次）', [calc.nightOf(at(22)), calc.nightOf(at(1, 30, 4))], ['2026-12-03', '2026-12-03']);
 check('跨月的半夜也对', calc.nightOf(new Date(2027, 0, 1, 2)), '2026-12-31');
