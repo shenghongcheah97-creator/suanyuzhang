@@ -17,8 +17,8 @@ description: 算鱼账项目的架构约束、常见避坑要点与发布上线�
 ## 发版与部署检查清单
 1. 修改网页文件后，同步把 `app.js` 的 `APP_VERSION` 与 `sw.js` 的 `VERSION` 一起加 1。
 2. 本地检查所有 `.js` 语法与模块链接无误；改动 `worker.js` 时需用本机 D1 跑通测试。
-3. 把最新版本文件同步复制到 `上传用/` 文件夹。
+3. 本文件夹就是 git 仓库（远端 `origin/main`），网页和 Worker 文件都在里面；`.gitignore` 已排除 `.dev.vars`、`测试照片`、`.wrangler`、`上传用`。
 4. 若改了 `schema.sql`（仅允许 `IF NOT EXISTS` 安全变更），先跑：
    `npx.cmd wrangler d1 execute suanyuzhang --remote --file=schema.sql -y`
 5. 若改了 `worker.js` 或 `wrangler.toml`，跑：`npx.cmd wrangler deploy`
-6. 网页推送到 `https://github.com/shenghongcheah97-creator/suanyuzhang.git`（包含 `上传用/*` 与 `README.md`；**绝对不要**把 `.dev.vars`、`测试照片`、`.wrangler` 传上去）。
+6. 在本文件夹 `git add -A`、`git commit`、`git push`（推送前用 `git status` 确认**绝对没有** `.dev.vars`、`测试照片`、`.wrangler`）。
