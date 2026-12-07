@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 29; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 30; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]

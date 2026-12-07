@@ -573,13 +573,18 @@ check('时段：日出 7:10、日落 19:20（没有天气资料时）', [[5, 50]
 check('时段：跟着当地的日出日落', [sky.phaseOf(at(6, 30), '07:30', '19:00'), sky.phaseOf(at(17, 45), '07:30', '19:00'), sky.phaseOf(at(19, 45), '07:30', '19:00')], ['night', 'evening', 'night']);
 check('天气代码 → 画面', [0, 1, 2, 3, 45, 51, 61, 80, 63, 81, 65, 82, 95, 99, null].map((c) => sky.weatherKind(c)),
   ['clear', 'clear', 'few', 'cloudy', 'cloudy', 'drizzle', 'drizzle', 'drizzle', 'rain', 'rain', 'heavy', 'heavy', 'storm', 'storm', 'clear']);
-check('看雨量：几乎没雨就只画阴天，有雨才下', [sky.weatherKind(80, 9), sky.weatherKind(80, 3), sky.weatherKind(80, 0.48), sky.weatherKind(61, 1), sky.weatherKind(95, 0), sky.weatherKind(95, 3), sky.weatherKind(3, 1.2), sky.weatherKind(1, 0)],
-  ['heavy', 'rain', 'cloudy', 'drizzle', 'cloudy', 'storm', 'drizzle', 'clear']);
+check('看雨量：几乎没雨就只画阴天，有雨才下；打雷不管雨量', [sky.weatherKind(80, 9), sky.weatherKind(80, 3), sky.weatherKind(80, 0.48), sky.weatherKind(61, 1), sky.weatherKind(95, 0), sky.weatherKind(95, 3), sky.weatherKind(3, 1.2), sky.weatherKind(1, 0)],
+  ['heavy', 'rain', 'cloudy', 'drizzle', 'storm', 'storm', 'drizzle', 'clear']);
 check('天气位置：定位四舍五入到 0.1 度、没有就用网络位置、再没有用马六甲',
   [worker.weatherPlace({ lat: 2.234, lon: 102.25 }, {}), worker.weatherPlace({ lat: '2' }, { latitude: '3.14', longitude: '101.69' }), worker.weatherPlace({}, {})],
   [{ lat: 2.2, lon: 102.3, src: 'gps' }, { lat: 3.1, lon: 101.7, src: 'ip' }, { lat: 2.2, lon: 102.2, src: 'default' }]);
-check('天气资料只留要用的', [worker.cleanWeather({ current: { weather_code: 95, temperature_2m: 27.3, precipitation: 4.2, cloud_cover: 100 }, daily: { sunrise: ['2026-12-06T07:08'], sunset: ['2026-12-06T19:05'] } }), worker.cleanWeather({ current: {} })],
-  [{ code: 95, temp: 27.3, rain: 4.2, cloud: 100, sunrise: '07:08', sunset: '19:05' }, null]);
+check('天气资料只留要用的；15 分钟雨量换成每小时', [worker.cleanWeather({ current: { weather_code: 95, temperature_2m: 27.3, precipitation: 4.2, cloud_cover: 100, interval: 900 }, daily: { sunrise: ['2026-12-06T07:08'], sunset: ['2026-12-06T19:05'] } }), worker.cleanWeather({ current: {} })],
+  [{ code: 95, temp: 27.3, rain: 16.8, cloud: 100, sunrise: '07:08', sunset: '19:05' }, null]);
+// 2026-12-07 马六甲真实资料：一直在下雨打雷，模型「现在」只说阵雨 0.35 毫米（15 分钟）→ 以前画成阴天
+check('过去一小时打过雷就算打雷，雨量看最近半小时', [worker.cleanWeather({
+  current: { time: '2026-12-07T18:15', interval: 900, weather_code: 80, temperature_2m: 26.8, precipitation: 0.35, cloud_cover: 98 },
+  minutely_15: { time: ['2026-12-07T17:15', '2026-12-07T17:30', '2026-12-07T17:45', '2026-12-07T18:00', '2026-12-07T18:15'], weather_code: [95, 95, 81, 81, 80], precipitation: [0.65, 0.65, 0.65, 0.65, 0.35] } })].map((w) => [w.code, w.rain, sky.weatherKind(w.code, w.rain)]),
+  [[95, 2.6, 'storm']]);
 check('晚上 9 点到半夜 4:59 提醒休息', [calc.isRestTime(at(20, 59)), calc.isRestTime(at(21)), calc.isRestTime(at(2)), calc.isRestTime(at(5))], [false, true, true, false]);
 check('过了半夜还算前一晚（同一晚只提醒一次）', [calc.nightOf(at(22)), calc.nightOf(at(1, 30, 4))], ['2026-12-03', '2026-12-03']);
 check('跨月的半夜也对', calc.nightOf(new Date(2027, 0, 1, 2)), '2026-12-31');

@@ -684,12 +684,22 @@ export function cleanWeather(d) {
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
   const hm = (v) => (typeof v === 'string' && /T\d\d:\d\d/.test(v) ? v.slice(11, 16) : null);
   if (!Number.isInteger(c?.weather_code)) return null;
-  return { code: c.weather_code, temp: num(c.temperature_2m), rain: num(c.precipitation), cloud: num(c.cloud_cover), sunrise: hm(d?.daily?.sunrise?.[0]), sunset: hm(d?.daily?.sunset?.[0]) };
+  // current 的雨量只是这一格（通常 15 分钟）的，要换成「每小时」才对得上画面的标准
+  const perHour = (v, sec) => (num(v) == null ? null : (v * 3600) / (num(sec) || 900));
+  let code = c.weather_code;
+  let rain = perHour(c.precipitation, c.interval);
+  // 天气模型常慢半拍：过去一小时打过雷就当还在打雷；雨量取最近半小时最大的
+  const m = d?.minutely_15;
+  const past = Array.isArray(m?.time) ? m.time.map((t, i) => ({ t, code: m.weather_code?.[i], rain: perHour(m.precipitation?.[i], 900) })).filter((p) => typeof p.t === 'string' && p.t <= String(c.time)) : [];
+  if (code < 95 && past.some((p) => Number.isInteger(p.code) && p.code >= 95)) code = 95;
+  for (const p of past.slice(-2)) if (p.rain != null && (rain == null || p.rain > rain)) rain = p.rain;
+  if (rain != null) rain = Math.round(rain * 10) / 10;
+  return { code, temp: num(c.temperature_2m), rain, cloud: num(c.cloud_cover), sunrise: hm(d?.daily?.sunrise?.[0]), sunset: hm(d?.daily?.sunset?.[0]) };
 }
 
 async function weatherRoute(env, body, fam, now, request) {
   const p = weatherPlace(body, request?.cf);
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&current=weather_code,temperature_2m,precipitation,cloud_cover&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&current=weather_code,temperature_2m,precipitation,cloud_cover&minutely_15=weather_code,precipitation&past_minutely_15=4&forecast_minutely_15=1&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
   let w = null;
   try {
     const res = await fetch(url, { cf: { cacheTtl: 900, cacheEverything: true } });

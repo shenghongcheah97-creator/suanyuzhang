@@ -32,9 +32,9 @@ export function weatherKind(code, rain) {
   else if (code === 65 || code === 67 || code === 82) k = 'heavy';
   else if (code >= 95) k = 'storm';
   // 有雨量就看雨量（毫米 / 小时），比代码准：代码常常只是「可能有阵雨」，其实没下
+  if (code >= 95) return 'storm'; // 打雷就画打雷，不管雨量
   if (typeof rain === 'number' && (code >= 51 || rain >= 0.5)) {
     if (rain < 0.5) return 'cloudy'; // 说有雨但几乎没有：只画阴天
-    if (code >= 95) return 'storm';
     return rain >= 7.6 ? 'heavy' : rain >= 2.5 ? 'rain' : 'drizzle';
   }
   return k;
