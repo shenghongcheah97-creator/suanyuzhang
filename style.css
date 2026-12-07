@@ -172,9 +172,9 @@ body:not(.at-home) .sky-sun { margin-right: -40px; }
 .sky-rain { inset: 0; opacity: 0; z-index: 1; }
 .sky-rain i { position: absolute; left: -10%; right: -10%; top: -200px; bottom: 0; background: url(rain.svg) 0 0 / 200px 200px repeat; animation: rain-fall .9s linear infinite; }
 .sky-rain .r2 { background-size: 150px 150px; background-position: 70px 40px; animation-duration: .7s; opacity: .7; }
-:root[data-weather="drizzle"] .sky-rain { opacity: .5; }
+:root[data-weather="drizzle"] .sky-rain { opacity: .9; } /* 太淡在手机上看起来像没下雨 */
 :root[data-weather="drizzle"] .sky-rain i { animation-duration: 1.4s; }
-:root[data-weather="drizzle"] .sky-rain .r2 { display: none; }
+:root[data-weather="drizzle"] .sky-rain .r2 { animation-duration: 1.1s; }
 :root[data-weather="rain"] .sky-rain { opacity: .8; }
 :root:is([data-weather="heavy"], [data-weather="storm"]) .sky-rain { opacity: 1; }
 :root:is([data-weather="heavy"], [data-weather="storm"]) .sky-rain i { animation-duration: .55s; background-size: 120px 120px; }
