@@ -1,0 +1,40 @@
+# 【Claude（Anthropic）制作 · 算鱼账】Cloudflare Worker 设定
+name = "suanyuzhang"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+# 只接受这些网址发来的请求（逗号隔开，不要有结尾的斜线）；localhost 是在电脑上测试用的
+ALLOWED_ORIGINS = "https://shenghongcheah97-creator.github.io,http://localhost:8000"
+# Google 登录的「OAuth 用户端 ID」（公开的，不是机密），跟 sync.js 里的 GOOGLE_CLIENT_ID 要一样
+GOOGLE_CLIENT_ID = "293554179442-4n0t2tbm69fvasid269p8e3kld2379su.apps.googleusercontent.com"
+# 用哪个 Gemini 模型，可以写几个用逗号隔开：前一个太忙或被停用就自动换下一个
+# Google 会改名、停用旧模型（2026-11 测过：2.5-flash 已停用，3.8-flash 常常太忙），部署前到 AI Studio 确认
+GEMINI_MODEL = "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-flash-latest,gemini-3.8-flash"
+
+# 手机通知（Web Push）：公开金钥（不是机密），跟 sync.js 的 VAPID_PUBLIC_KEY 要一样；私钥是机密，见下面
+VAPID_PUBLIC_KEY = "BIeeqOW7M4U3jHePWPG8bOH1a7TWivZt7aa7NNhKmLM7JIiWKPystbfO3A5SmX4S9HJg-wCA7aDf1P_agxOrnO8"
+# 推送服务要一个联络方式，用 App 网址（不放个人邮箱）
+VAPID_SUBJECT = "https://shenghongcheah97-creator.github.io/suanyuzhang/"
+
+# 每小时跑一次：马来西亚晚上 9 点提醒休息；有问题超过 1 小时就通知
+[triggers]
+crons = ["0 * * * *"]
+
+# D1 资料库：database_id 换成 `npx.cmd wrangler d1 create suanyuzhang` 显示的那串
+[[d1_databases]]
+binding = "DB"
+database_name = "suanyuzhang"
+database_id = "cfddd5ce-9a16-42eb-9dbf-bde3595ed791"
+
+# 下面三个是机密，绝不写在这里，用指令设定：
+#   npx.cmd wrangler secret put GEMINI_API_KEY
+#   npx.cmd wrangler secret put BRIDGE_URL       （Apps Script 网页应用的网址）
+#   npx.cmd wrangler secret put BRIDGE_SECRET    （自己编一串 32 个字以上的乱码）
+#   VAPID_PRIVATE_JWK（通知用的私钥，Claude 生成后直接放进去，没有显示出来；弄丢了就重新生成一对，手机重新开通知）
+# 只给本机测试用、正式环境绝不设定：TEST_GOOGLE_JWKS、TEST_PUSH_ORIGIN、TEST_CRON_HOUR、FAIL_LIMIT、RATE_PER_MIN
+# 在电脑上测试时，写在 .dev.vars 里（这个文件不会上传）
+
+# 不保留请求日志
+[observability]
+enabled = false

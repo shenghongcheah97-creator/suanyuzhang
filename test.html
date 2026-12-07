@@ -1,0 +1,604 @@
+<!doctype html>
+<!-- 【Claude（Anthropic）制作 · 算鱼账 第一阶段】自动测试页：打开即跑，全部 ✅ 才算通过 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="author" content="Claude (Anthropic)">
+  <title>算鱼账 自动测试（Claude 制作）</title>
+  <style>
+    body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 18px; margin: 16px; background: #fff; color: #000; }
+    h1 { font-size: 26px; } h2 { font-size: 22px; margin-top: 20px; border-bottom: 2px solid #000; }
+    #summary { font-size: 28px; font-weight: 800; padding: 12px; border: 4px solid #000; border-radius: 12px; }
+    #summary.ok { background: #e3f4e8; border-color: #0a7a2f; } #summary.bad { background: #fdecea; border-color: #c62828; }
+    .fail { color: #c62828; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>算鱼账 自动测试（Claude 制作）</h1>
+  <p>使用独立的测试资料库 <code>suanyuzhang-test</code>，不会碰到真资料。</p>
+  <div id="summary">测试中…</div>
+  <div id="out"></div>
+<script type="module">
+import * as calc from './calc.js';
+import * as db from './db.js';
+import * as boats from './boats.js';
+import * as prices from './prices.js';
+import * as receipts from './receipts.js';
+import * as sync from './sync.js';
+import { ZipWriter, readZip } from './zip.js';
+import * as ocr from './ocr.js';
+import * as worker from './worker.js';
+import * as sky from './sky.js';
+const todayStr = calc.todayStr();
+
+const out = document.getElementById('out');
+let pass = 0, fail = 0;
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; e.textContent = text; return e; };
+const title = (t) => out.append(el('h2', '', t));
+function check(name, actual, expected) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  ok ? pass++ : fail++;
+  out.append(el('div', ok ? '' : 'fail', (ok ? '✅ ' : '❌ ') + name + (ok ? '' : `　得到 ${JSON.stringify(actual)}，应该是 ${JSON.stringify(expected)}`)));
+}
+
+// ───── 计算 ─────
+title('计算：8 行真实数据');
+const rows8 = [['2.4', '3.50', '8.40'], ['14.2', '2.00', '28.40'], ['0.7', '1.80', '1.26'], ['3.1', '1.60', '4.96'],
+  ['3.3', '1.50', '4.95'], ['2.4', '0.50', '1.20'], ['1.5', '4.00', '6.00'], ['0.8', '0.80', '0.64']];
+const lines8 = rows8.map(([q, p, want]) => {
+  const amountCents = calc.lineAmount(calc.parseQty(q), calc.parseMoney(p));
+  check(`${q} × ${p} = ${want}`, calc.formatRM(amountCents), want);
+  return { amountCents };
+});
+check('8 行合计 = 55.81', calc.formatRM(calc.sumTotal(lines8)), '55.81');
+
+title('计算：另外 4 行');
+for (const [q, p, want] of [['11.1', '3.60', '39.96'], ['15.8', '2.00', '31.60'], ['8.6', '6.50', '55.90'], ['14.8', '2.00', '29.60']]) {
+  check(`${q} × ${p} = ${want}`, calc.formatRM(calc.lineAmount(calc.parseQty(q), calc.parseMoney(p))), want);
+}
+
+title('输入解析');
+for (const [s, want] of [['0.7', 700], ['14', 14000], ['999', 999000], ['2.4', 2400]]) check(`数量 "${s}" → ${want}`, calc.parseQty(s), want);
+for (const s of ['999.1', '1.25', 'abc', '', '1..2', '0', '0.0', '-1', '1000']) check(`数量 "${s}" 拒绝`, calc.parseQty(s), null);
+for (const [s, want] of [['0.5', 50], ['999.99', 99999], ['3.5', 350], ['3.50', 350]]) check(`单价 "${s}" → ${want}`, calc.parseMoney(s), want);
+for (const s of ['1000', '1.234', '0', 'x']) check(`单价 "${s}" 拒绝`, calc.parseMoney(s), null);
+check('格式：2400 → "2.4"', calc.formatQty(2400), '2.4');
+check('格式：14000 → "14"', calc.formatQty(14000), '14');
+check('格式：5 分 → "0.05"', calc.formatRM(5), '0.05');
+
+title('大数字键盘');
+check('数量 "2.4" 再按 5 → 不接受（只能 1 位小数）', calc.typeKey('2.4', '5', 'qty'), '2.4');
+check('数量 "99" 按 9 → "999"', calc.typeKey('99', '9', 'qty'), '999');
+check('数量 "999" 按 9 → 不接受', calc.typeKey('999', '9', 'qty'), '999');
+check('数量 "999." 按 1 → 不接受（超过 999）', calc.typeKey('999.', '1', 'qty'), '999.');
+check('单价空的按 . → "0."', calc.typeKey('', '.', 'price'), '0.');
+check('单价 "3.50" 按 1 → 不接受', calc.typeKey('3.50', '1', 'price'), '3.50');
+check('单价 "3.5" 按 . → 不接受第二个点', calc.typeKey('3.5', '.', 'price'), '3.5');
+check('"0" 按 7 → "7"', calc.typeKey('0', '7', 'qty'), '7');
+check('退格', calc.typeKey('12', 'back', 'qty'), '1');
+check('价格跳动 3.50 → 6.00 超过 50%', calc.priceJump(600, 350), true);
+check('价格跳动 3.50 → 4.00 没超过', calc.priceJump(400, 350), false);
+
+// ───── 资料库 ─────
+const SESSION = 'TestSessionToken_0123456789abcdefghijklmnop'; // 43 个字，跟真的登录凭证一样长
+db.useDB('suanyuzhang-test');
+await db.deleteDB();
+await db.saveSettings({ session: SESSION, email: 'test@example.com' });
+
+const boatA = await boats.addBoat('测试船A');
+const boatB = await boats.addBoat('测试船B');
+const boatC = await boats.addBoat('测试船C');
+const mk = async (name, boat = boatA) => boats.addItem(boat.id, name);
+async function save(boat, date, lines, no) {
+  const d = await receipts.newDraft(boat);
+  d.date = date;
+  if (no != null) d.no = no;
+  d.lines = lines.map(([it, q, p]) => receipts.makeLine(it, calc.parseQty(q), calc.parseMoney(p)));
+  return receipts.commit(d);
+}
+const asOf = async (it, date, boat = boatA) => (await prices.getPriceAsOf(boat.id, it.id, date))?.priceCents ?? null;
+
+title('价格：按单据日期查');
+const p1 = await mk('价1');
+await save(boatA, '2026-11-01', [[p1, '1', '3.50']]);
+check('11/1 记 3.50 → 查 11/10 得 3.50', await asOf(p1, '2026-11-10'), 350);
+check('查 10/20（之前没价）得空，不拿未来价格猜', await asOf(p1, '2026-10-20'), null);
+await save(boatA, '2026-10-15', [[p1, '1', '3.00']]);
+check('补录 10/15 单价 3.00 → 查 10/20 得 3.00', await asOf(p1, '2026-10-20'), 300);
+check('补录不影响以后：查 12/31 仍是 3.50', await asOf(p1, '2026-12-31'), 350);
+
+title('价格：级联（删中间的单不影响后面）');
+const p2 = await mk('价2');
+await save(boatA, '2026-09-01', [[p2, '1', '3.00']]);
+const r5 = await save(boatA, '2026-09-05', [[p2, '1', '3.50']]);
+await save(boatA, '2026-09-09', [[p2, '1', '3.50']]);
+await receipts.deleteReceipt(r5.id);
+check('删 9/5 的单后，9/9 仍是 3.50', await asOf(p2, '2026-09-09'), 350);
+check('9/6 回到 3.00', await asOf(p2, '2026-09-06'), 300);
+
+title('价格：同一天多张单');
+const p3 = await mk('价3');
+const r3a = await save(boatA, '2026-08-10', [[p3, '1', '3.80']]);
+await save(boatA, '2026-08-10', [[p3, '2', '3.80']]);
+await receipts.deleteReceipt(r3a.id);
+check('同天同价两张，删一张 → 仍是 3.80', await asOf(p3, '2026-08-10'), 380);
+const p4 = await mk('价4');
+await save(boatA, '2026-08-11', [[p4, '1', '3.80']]);
+const r4b = await save(boatA, '2026-08-11', [[p4, '1', '4.00']]);
+check('同天 3.80 / 4.00 → 取后保存的 4.00', await asOf(p4, '2026-08-11'), 400);
+await receipts.deleteReceipt(r4b.id);
+check('删掉后保存那张 → 变回 3.80', await asOf(p4, '2026-08-11'), 380);
+
+title('价格：删除、还原、改日期');
+const p5 = await mk('价5');
+const r5only = await save(boatA, '2026-07-01', [[p5, '1', '5.00']]);
+await receipts.deleteReceipt(r5only.id);
+check('删掉当天唯一的单 → 没有价格', await asOf(p5, '2026-07-01'), null);
+await receipts.restoreReceipt(r5only.id);
+check('还原 → 价格回来', await asOf(p5, '2026-07-01'), 500);
+const p6 = await mk('价6');
+const r6 = await save(boatA, '2026-10-15', [[p6, '1', '4.20']]);
+const d6 = receipts.draftFromReceipt(await receipts.getReceipt(r6.id));
+d6.date = '2026-10-16';
+await receipts.commit(d6);
+check('改日期 10/15 → 10/16：10/15 没有价格', await asOf(p6, '2026-10-15'), null);
+check('改日期 10/15 → 10/16：10/16 是 4.20', await asOf(p6, '2026-10-16'), 420);
+check('改过的单标「已修改」', !!(await receipts.getReceipt(r6.id)).editedAt, true);
+
+title('价格：历史折叠');
+const p7 = await mk('价7');
+await save(boatA, '2026-06-01', [[p7, '1', '3.50']]);
+await save(boatA, '2026-06-02', [[p7, '1', '3.50']]);
+await save(boatA, '2026-06-03', [[p7, '1', '3.80']]);
+const hist = await prices.getPriceHistory(boatA.id, p7.id);
+check('3.50、3.50、3.80 → 显示两段', hist.map((r) => [r.priceCents, r.from, r.to]), [[380, '2026-06-03', '2026-06-03'], [350, '2026-06-01', '2026-06-02']]);
+
+title('价格：全部重建结果一样');
+const snap = async () => (await db.dbGetAll('prices')).map(({ updatedAt, ...r }) => r).sort((a, b) => (a.id < b.id ? -1 : 1));
+const statsSnap = async () => (await db.dbGetAll('itemStats')).filter((s) => s.usageCount > 0).sort((a, b) => (a.itemId < b.itemId ? -1 : 1));
+const before = await snap();
+const statsBefore = await statsSnap();
+await receipts.rebuildAllDerived();
+check('价格：清空重建 = 逐笔计算', await snap(), before);
+check('使用次数：清空重建 = 逐笔计算', await statsSnap(), statsBefore);
+
+title('单号');
+await save(boatB, '2026-11-20', [[await mk('号1', boatB), '1', '1.00']], '12');
+check('船 B 最大 12 → 下一张 13', await boats.nextReceiptNo(boatB.id), 13);
+check('船 C 不受影响 → 1', await boats.nextReceiptNo(boatC.id), 1);
+const r13 = await save(boatB, '2026-11-21', [[(await boats.listItems(boatB.id))[0], '1', '1.00']]);
+check('自动单号 = 13', r13.no, '13');
+await receipts.deleteReceipt(r13.id);
+check('删掉 13 号后 → 下一张 14（不回退）', await boats.nextReceiptNo(boatB.id), 14);
+const it1 = (await boats.listItems(boatB.id))[0];
+await save(boatB, '2026-11-22', [[it1, '1', '1.00']], '20');
+await save(boatB, '2026-11-23', [[it1, '1', '1.00']], '20');
+const dupSet = receipts.findDuplicateNos(await receipts.listReceipts());
+check('同船同单号 → 两张都标「单号重复」', [...dupSet].length, 2);
+
+title('使用次数排序');
+const u1 = await mk('常用', boatC), u2 = await mk('少用', boatC);
+await save(boatC, '2026-11-01', [[u2, '1', '1.00']]);
+await save(boatC, '2026-11-02', [[u1, '1', '1.00']]);
+await save(boatC, '2026-11-03', [[u1, '1', '1.00']]);
+check('常用的排前面', (await boats.listItems(boatC.id, { byUsage: true })).map((i) => i.name), ['常用', '少用']);
+
+title('快照：改名、停用不影响旧单');
+const snapItem = await mk('快照鱼');
+const rs = await save(boatA, '2026-05-01', [[snapItem, '2.4', '3.50']]);
+await boats.renameItem(snapItem.id, '改过的名');
+await boats.setItemActive(snapItem.id, 0);
+await boats.renameBoat(boatA.id, '改过的船');
+await boats.setBoatActive(boatA.id, 0);
+const rsAfter = await receipts.getReceipt(rs.id);
+check('旧单鱼名仍是「快照鱼」', rsAfter.lines[0].itemName, '快照鱼');
+check('旧单船名仍是「测试船A」', rsAfter.boatName, '测试船A');
+check('旧单单价仍是 3.50、金额 8.40', [rsAfter.lines[0].priceCents, rsAfter.totalCents], [350, 840]);
+await boats.setBoatActive(boatA.id, 1);
+
+title('删除与还原渔船、鱼名、月结已结清');
+const tmpBoat = await boats.addBoat('临时船');
+const tmpItem = await boats.addItem(tmpBoat.id, '临时鱼');
+await boats.setMonthSettled(tmpBoat.id, '2026-12', true);
+check('标月结已结清', !!(await boats.getBoat(tmpBoat.id)).settled?.['2026-12'], true);
+await boats.setMonthSettled(tmpBoat.id, '2026-12', false);
+check('改回未结清', !!(await boats.getBoat(tmpBoat.id)).settled?.['2026-12'], false);
+await boats.deleteItem(tmpItem.id);
+check('删除鱼名后列表不出现', (await boats.listItems(tmpBoat.id, { includeInactive: true })).some((i) => i.id === tmpItem.id), false);
+await boats.restoreItem(tmpItem.id);
+check('撤销删除鱼名后回来', (await boats.listItems(tmpBoat.id, { includeInactive: true })).some((i) => i.id === tmpItem.id), true);
+await boats.deleteBoat(tmpBoat.id);
+check('删除渔船后列表不出现', (await boats.listBoats(true)).some((b) => b.id === tmpBoat.id), false);
+await boats.restoreBoat(tmpBoat.id);
+check('撤销删除渔船后回来', (await boats.listBoats(true)).some((b) => b.id === tmpBoat.id), true);
+await boats.deleteBoat(tmpBoat.id);
+
+title('别名');
+const al = await mk('大蓝成');
+await boats.addAlias(al.id, '蓝成仔');
+let threw = '';
+try { await boats.addAlias(p1.id, '蓝成仔'); } catch (e) { threw = e.userMessage; }
+check('同船同一个写法不能给两条鱼', threw.includes('已经是'), true);
+const removed = await boats.removeAlias(al.id, '蓝成仔');
+check('删别名', (await boats.getItem(al.id)).aliases.length, 0);
+await boats.restoreAlias(al.id, removed);
+check('撤销删别名', (await boats.getItem(al.id)).aliases.map((a) => a.text), ['蓝成仔']);
+
+title('保存检查');
+const empty = await receipts.newDraft(boatA);
+check('没有行不能保存', receipts.validateDraft(empty)[0], '还没有加任何鱼');
+threw = '';
+try { await receipts.commit(empty); } catch (e) { threw = e.userMessage; }
+check('commit 也会拒绝', threw, '还没有加任何鱼');
+
+title('同步字段');
+const sb = await boats.addBoat('同步测试船');
+const rev1 = (await db.dbGet('boats', sb.id)).localRevision;
+check('新增 → 待上传、版本 1', [(await db.dbGet('boats', sb.id)).syncedAt, rev1], [null, 1]);
+await boats.renameBoat(sb.id, '同步测试船2');
+check('修改 → 版本 +1', (await db.dbGet('boats', sb.id)).localRevision, 2);
+check('上传途中又改了 → 回执不清除待上传', await db.markSynced('boats', sb.id, 1, 5, Date.now()), false);
+check('回执版本对 → 清除待上传', await db.markSynced('boats', sb.id, 2, 6, Date.now()), true);
+check('删除是软删除（资料还在，deleted=1）', (await receipts.getReceipt(r13.id)).deleted, 1);
+
+title('事务：出错就一笔都不写');
+try {
+  await db.tx(['receipts', 'prices', 'itemStats'], 'readwrite', async (t) => {
+    await db.putRaw(t, 'receipts', db.newRow({ id: 'x-fail', boatId: 'b', date: '2026-01-01', lines: [] }));
+    await db.putRaw(t, 'prices', { id: 'p-fail', boatId: 'b', itemId: 'i', effectiveDate: '2026-01-01', priceCents: 1 });
+    await db.putRaw(t, 'itemStats', { itemId: 'i-fail', usageCount: 1 });
+    throw new Error('模拟出错');
+  });
+} catch { /* 预期会出错 */ }
+check('单据没写入', await db.dbGet('receipts', 'x-fail'), undefined);
+check('价格没写入', await db.dbGet('prices', 'p-fail'), undefined);
+check('使用次数没写入', await db.dbGet('itemStats', 'i-fail'), undefined);
+
+title('照片 ZIP');
+const a = new Uint8Array(3000).map((_, i) => (i * 7) % 256);
+const b = new TextEncoder().encode('中文内容');
+const zw = new ZipWriter();
+zw.add('一.bin', a);
+zw.add('目录/二.txt', b);
+const files = readZip(await zw.finish().arrayBuffer());
+check('解包文件名', files.map((f) => f.name), ['一.bin', '目录/二.txt']);
+check('第一个文件每个字节相同', files[0].data.every((v, i) => v === a[i]) && files[0].data.length === a.length, true);
+check('第二个文件内容相同', new TextDecoder().decode(files[1].data), '中文内容');
+
+// 照片导出 → 清掉 → 导入
+const photoBytes = new Uint8Array(5000).map((_, i) => (i * 13) % 256);
+const pr = await save(boatB, '2026-11-24', [[it1, '1', '1.00']], '99');
+await db.tx(['photos', 'receipts'], 'readwrite', async (t) => {
+  await db.putRow(t, 'photos', db.newRow({ id: 'photo-test', receiptId: pr.id, data: photoBytes.buffer.slice(0), mime: 'image/jpeg', width: 10, height: 10, bytes: photoBytes.length, takenAt: Date.now(), cloudFileId: null }));
+  const r = await db.get(t, 'receipts', pr.id);
+  r.photoId = 'photo-test';
+  await db.putRow(t, 'receipts', r);
+});
+const pz = await db.exportPhotosZip('2026-11');
+check('导出 11 月照片 1 张', pz?.count, 1);
+await db.tx(['photos'], 'readwrite', (t) => db.clearStore(t, 'photos'));
+const pi = await db.importPhotosZip(await pz.blob.arrayBuffer());
+check('导入照片 1 张', pi.added, 1);
+const back = await db.dbGet('photos', 'photo-test');
+check('照片每个字节相同', new Uint8Array(back.data).every((v, i) => v === photoBytes[i]) && back.data.byteLength === photoBytes.length, true);
+check('再导入一次不会重复', (await db.importPhotosZip(await pz.blob.arrayBuffer())).added, 0);
+window.__photoZip = pz.blob; // 给外部检查用
+
+title('资料备份：导出 → 清空 → 导入');
+const countBefore = (await receipts.listReceipts()).length;
+const priceBefore = await asOf(p1, '2026-11-10');
+const data = await db.exportData();
+check('备份不含登录凭证', JSON.stringify(data).includes(SESSION), false);
+await db.tx(['boats', 'items', 'receipts', 'prices', 'itemStats'], 'readwrite', async (t) => {
+  for (const s of ['boats', 'items', 'receipts', 'prices', 'itemStats']) await db.clearStore(t, s);
+});
+const imp = await db.importData(JSON.parse(JSON.stringify(data)));
+await receipts.rebuildAllDerived();
+check('单据全部回来', (await receipts.listReceipts()).length, countBefore);
+check('价格重建正确（价1 在 11/10 = 3.50）', await asOf(p1, '2026-11-10'), priceBefore);
+check('再导入一次全部跳过', (await db.importData(data)).added, 0);
+threw = '';
+try { await db.importData({ hello: 1 }); } catch (e) { threw = e.userMessage; }
+check('乱七八糟的文件拒绝', threw, '这不是算鱼账的资料备份文件');
+const bad = JSON.parse(JSON.stringify(data));
+bad.receipts = [{ ...bad.receipts[0], id: 'bad-1', updatedAt: Date.now() + 1e9, lines: [{ itemId: 'x', qtyMilli: 1000, priceCents: 100, amountCents: 999 }] }];
+bad.boats = []; bad.items = [];
+check('金额对不上的单据不收', (await db.importData(bad)).skipped, 1);
+
+title('自动备份');
+check('第一次自动备份会做', await db.maybeAutoBackup(), true);
+check('7 天内不重复做', await db.maybeAutoBackup(), false);
+for (let i = 0; i < 5; i++) { await new Promise((r) => setTimeout(r, 2)); await db.maybeAutoBackup(true); }
+check('只留最近 4 份', (await db.listBackups()).length, 4);
+
+// ═════════ 第二阶段：拍照识别 ═════════
+title('识别结果校验（前端）');
+const ocrBoat = await boats.addBoat('识别船');
+const oA = await boats.addItem(ocrBoat.id, '大蓝成');
+await boats.addAlias(oA.id, '圆蓝');
+const oB = await boats.addItem(ocrBoat.id, '毛仔');
+const oItems = await boats.listItems(ocrBoat.id);
+const good = ocr.validateOcr({ lines: [
+  { matchedItemName: '大蓝成', rawText: '大蓝成', qty: 2.4, confidence: 'high' },
+  { matchedItemName: '圆蓝', rawText: '圆蓝', qty: '3', confidence: 'medium' },
+  { matchedItemName: '鲨鱼', rawText: '鲨鱼', qty: 1, confidence: 'high' },
+  { matchedItemName: null, rawText: '毛子', qty: 2.45, confidence: 'sure' },
+  { matchedItemName: '毛仔', rawText: '毛仔', qty: 1000, confidence: 'low' },
+] }, oItems);
+check('名字配对', good.map((l) => l.item?.name ?? null), ['大蓝成', '大蓝成', null, null, '毛仔']);
+check('别名「圆蓝」对应回大蓝成', good[1].item.id, oA.id);
+check('数量：2.4 → 2400，"3" → 3000，2.45 / 1000 → 空', good.map((l) => l.qtyMilli), [2400, 3000, 1000, null, null]);
+check('把握不在清单里 → low', good[3].confidence, 'low');
+const rejects = (data) => { try { ocr.validateOcr(data, oItems); return '没拒绝'; } catch { return '拒绝'; } };
+check('不是物件 → 拒绝', rejects('abc'), '拒绝');
+check('没有 lines → 拒绝', rejects({ rows: [] }), '拒绝');
+check('0 行 → 拒绝（当作识别不到）', rejects({ lines: [] }), '拒绝');
+check('61 行 → 拒绝', rejects({ lines: Array(61).fill({ matchedItemName: '毛仔', rawText: '毛仔', qty: 1, confidence: 'high' }) }), '拒绝');
+check('行不是物件 → 拒绝', rejects({ lines: ['毛仔 2.4'] }), '拒绝');
+
+title('识别 → 草稿');
+await save(ocrBoat, todayStr, [[oB, '1', '4.00']]);
+const pd = await ocr.toDraft(ocrBoat, 'photo-x', ocr.validateOcr({ lines: [
+  { matchedItemName: '毛仔', rawText: '毛仔', qty: 2, confidence: 'high' },
+  { matchedItemName: '大蓝成', rawText: '大蓝成', qty: 1, confidence: 'medium' },
+  { matchedItemName: null, rawText: '蓝成', qty: 1.5, confidence: 'low' },
+] }, oItems));
+check('单价按今天的价格带出（毛仔 4.00），没价格的留空', pd.lines.map((l) => l.priceCents), [400, null, null]);
+check('金额：有齐的才算', pd.lines.map((l) => l.amountCents), [800, 0, 0]);
+check('来源是拍照，挂上照片', [pd.source, pd.photoId], ['photo', 'photo-x']);
+check('颜色：白 / 红（没价）/ 红（没认出）', pd.lines.map(receipts.lineState), ['', 'red', 'red']);
+check('有红行不能保存', receipts.validateDraft(pd).length > 0, true);
+// 她处理：第 2 行填价；第 3 行选成「大蓝成」并填价、核对
+Object.assign(pd.lines[1], { priceCents: 300, amountCents: 300 });
+check('填好价钱就不红（把握 medium 也不再标颜色）', receipts.lineState(pd.lines[1]), '');
+Object.assign(pd.lines[2], { itemId: oA.id, itemName: oA.name, priceCents: 300, amountCents: 450 });
+check('低把握的行不用一行行点开，可以直接保存', receipts.validateDraft(pd), []);
+check('都处理好 → 可以保存', receipts.validateDraft(pd), []);
+await receipts.commit(pd);
+title('照片上的单价（只在没有价钱时用）');
+const oC = await boats.addItem(ocrBoat.id, '牛尾');
+const pv = ocr.validateOcr({ lines: [
+  { matchedItemName: '毛仔', rawText: '毛仔', qty: 1, price: 9.9, confidence: 'high' },
+  { matchedItemName: '牛尾', rawText: '牛尾', qty: 2, price: 2.5, confidence: 'high' },
+  { matchedItemName: '牛尾', rawText: '牛尾', qty: 2, price: 2.555, confidence: 'high' },
+] }, await boats.listItems(ocrBoat.id));
+check('单价解析：9.9 → 990，2.5 → 250，3 位小数 → 空', pv.map((l) => l.priceCents), [990, 250, null]);
+const pd2 = await ocr.toDraft(ocrBoat, null, pv);
+check('有以前的价钱就用以前的（毛仔 4.00，不用照片的 9.90）', pd2.lines[0].priceCents, 400);
+check('没有价钱的鱼用照片上的单价（牛尾 2.50）', pd2.lines[1].priceCents, 250);
+check('照片上的单价不标红（看错了点一下就能改）', [pd2.lines[0].priceFromPhoto, pd2.lines[1].priceFromPhoto, receipts.lineState(pd2.lines[1])], [false, true, '']);
+check('单上的价（9.90）跟以前的（4.00）不一样也不标红', [pd2.lines[0].photoPriceCents, receipts.lineState(pd2.lines[0])], [990, '']);
+pd2.lines.splice(2, 1);
+check('可以直接保存', receipts.validateDraft(pd2), []);
+await receipts.commit(pd2);
+check('核对过的照片单价记进价格历史', (await prices.getPriceAsOf(ocrBoat.id, oC.id, todayStr))?.priceCents, 250);
+
+title('篮子重量、单号日期（第二批真实单据的写法）');
+const gA = await boats.addItem(ocrBoat.id, 'A目力');
+const gItems = await boats.listItems(ocrBoat.id);
+check('鱼名原文清理：篮子重量、(什)、圈字母都拿掉', ['47-60-67-66 A目力', '(什) 来哥', 'Ⓐ目力', '(B) 目力', '50-52-38-A目力'].map(ocr.cleanFishName), ['A目力', '来哥', 'A目力', 'B目力', 'A目力']);
+const gl = ocr.validateOcr({ lines: [
+  { matchedItemName: null, rawText: 'A目力', qty: 40.4, price: 3, confidence: 'medium', parts: [47, 60, 67, 66] },
+  { matchedItemName: null, rawText: '59-53-52', qty: null, price: null, confidence: 'low', parts: null },
+  { matchedItemName: null, rawText: '(什) 来哥', qty: 19, price: 1.5, confidence: 'high', parts: null },
+] }, gItems);
+check('识别没配上、但原文就是清单里的「A目力」→ 配上', gl[0].item?.id, gA.id);
+check('图上是「小毛仔」，识别配到「毛仔」→ 不算（大小不同）', ocr.validateOcr({ lines: [{ matchedItemName: '毛仔', rawText: '(什) 小毛仔', qty: 1, price: 2, confidence: 'high' }] }, gItems)[0].item, null);
+check('图上「A目力」配到「A目力」→ 照样配上', ocr.validateOcr({ lines: [{ matchedItemName: 'A目力', rawText: 'A目力', qty: 1, price: 2, confidence: 'high' }] }, gItems)[0].item?.name, 'A目力');
+check('图上是「B毛仔」，识别配到「毛仔」→ 不算（等级不同价钱不同）', ocr.validateOcr({ lines: [{ matchedItemName: '毛仔', rawText: 'B毛仔', qty: 1, price: 2, confidence: 'high' }] }, gItems)[0].item, null);
+check('下一行接着写的篮子重量并进上一行，不会多一行', [gl.length, gl[0].parts, gl[0].partsMilli], [2, [47, 60, 67, 66, 59, 53, 52], 404000]);
+const gd = await ocr.toDraft(ocrBoat, null, gl, ocr.slipMeta({ slipNo: '26333', date: '19/11' }, '2026-12-03'));
+check('篮子加起来 404、数量读成 40.4 → 淡黄提醒（不挡保存）', [receipts.lineState(gd.lines[0]), receipts.partsDiffer(gd.lines[0])], ['yellow', true]);
+check('单号、日期用单上的', [gd.no, gd.date, gd.noFromPhoto, gd.dateFromPhoto], ['26333', '2026-11-19', true, true]);
+gd.lines[0] = { ...gd.lines[0], qtyMilli: 404000, amountCents: 121200 };
+check('改成 404 → 不再因为篮子标红', receipts.partsDiffer(gd.lines[0]), false);
+check('日期：还没到的日子算去年（一月看十二月的单）', ocr.slipMeta({ date: '30/12' }, '2027-01-05').date, '2026-12-30');
+check('日期：不存在的日子 → 不用', [ocr.slipMeta({ date: '31/2' }, '2026-12-03').date, ocr.slipMeta({ date: '5/13' }, '2026-12-03').date, ocr.slipMeta({ date: 'abc' }).date], [null, null, null]);
+check('单号只收数字', [ocr.slipMeta({ slipNo: '26388' }).no, ocr.slipMeta({ slipNo: '2a' }).no], ['26388', null]);
+title('纸单表格、照片上写金额');
+const g15 = () => ({ rows: Array.from({ length: 16 }, (_, i) => [300 + i * 30, 700, 330 + i * 30, 900]), total: null, inked: null });
+let fg = { ...g15(), inked: [2, 5] };
+check('识别说第 1、4 行，有字的是第 2、5 格 → 多算了表头，格子往下挪一格', [ocr.alignRows(fg, [1, 4]), fg.rows.length, fg.rows[0][0]], [[1, 4], 15, 330]);
+fg = { ...g15(), inked: [1, 3, 5] };
+check('只有一行不一样（识别把第 3 行读成第 2 行）→ 用有字的行', [ocr.alignRows(fg, [1, 2, 5]), fg.rows.length], [[1, 3, 5], 16]);
+check('有字的行数对不上 → 不改', ocr.alignRows({ ...g15(), inked: [1, 2, 3] }, [1, 4]), null);
+const wl = { qtyMilli: 97000, priceCents: 300, writtenAmountCents: 29100 };
+check('单上已经写的金额：一样 → 白；不一样 → 淡黄', [receipts.writtenDiffers(wl), receipts.writtenDiffers({ ...wl, writtenAmountCents: 29000 }), receipts.lineState({ ...wl, itemId: 'x', writtenAmountCents: 29000, confidence: 'high' })], [false, true, 'yellow']);
+check('照片读到的金额、总计变成分', [ocr.validateOcr({ lines: [{ matchedItemName: '毛仔', rawText: '毛仔', qty: 97, price: 3, writtenAmount: 291, confidence: 'high' }] }, gItems)[0].writtenAmountCents, ocr.slipMeta({ writtenTotal: 319.5 }).writtenTotalCents], [29100, 31950]);
+const sty = ocr.slipStyleFrom({ headerBg: '#dbe9f7', headerText: '#dde4ee', line: '#f0f0f0' });
+check('照片读到的颜色太浅：线改深色、表头字改深色（一定看得清楚）', [sty.line, sty.headerText, sty.headerBg], ['#2b2b2b', '#1a1a1a', '#dbe9f7']);
+check('读不到颜色 → 用预设', ocr.slipStyleFrom(null), null);
+
+await boats.setBoatCode(ocrBoat.id, '5000');
+const allBoats = await boats.listBoats(false);
+check('单上写的船号认出是哪艘船（空格、大小写不管）', [boats.findBoatByText(allBoats, ' 5000 ')?.id, boats.findBoatByText(allBoats, '识别船')?.id, boats.findBoatByText(allBoats, '9999')], [ocrBoat.id, ocrBoat.id, null]);
+check('单上的船号读出来', ocr.slipMeta({ boat: ' 5000 ' }).boat, '5000');
+const twin = await boats.addBoat('5000');
+check('两艘船都对得上 → 不猜，让她选', boats.findBoatByText(await boats.listBoats(false), '5000'), null);
+await boats.setBoatActive(twin.id, 0);
+
+check('别名自动学习：「蓝成」变成大蓝成的自动写法', (await boats.getItem(oA.id)).aliases.map((a) => [a.text, a.auto]), [['圆蓝', 0], ['蓝成', 1]]);
+check('没改鱼名的行不学', (await boats.getItem(oB.id)).aliases.length, 0);
+
+title('Worker');
+// 假的 D1：只需要「没被封锁、没超次数、登录凭证有效」（真的 D1 测试在 test-sync.html）
+const fakeD1 = {
+  prepare(sql) {
+    return {
+      bind() { return this; },
+      async first(col) { return sql.includes('RETURNING count') ? 1 : sql.includes('FROM sessions') ? (col ? 'fam' : { family_hash: 'fam' }) : null; },
+      async run() { return {}; },
+      async all() { return { results: [] }; },
+    };
+  },
+  async batch() { return []; },
+};
+const env = { ALLOWED_ORIGINS: 'https://ok.example,http://localhost:8000', GEMINI_API_KEY: 'test-key', GEMINI_MODEL: 'm', DB: fakeD1 };
+const goodBody = { session: SESSION, mime: 'image/jpeg', image: 'QUJD', candidates: [{ name: '大蓝成', aliases: ['圆蓝'] }, { name: '毛仔', aliases: [] }] };
+// 浏览器不准在 Request 里自己设 Origin，所以用一个长得像 Request 的假物件
+const fakeReq = (body, origin, method, path) => ({
+  method, url: 'https://w.example' + path, headers: new Headers({ Origin: origin, 'Content-Type': 'application/json' }),
+  text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
+});
+const call = (body, origin = 'https://ok.example', method = 'POST', path = '/ocr', e = env) => worker.default.fetch(fakeReq(body, origin, method, path), e);
+const SCHEMA_HAS_PRICE = (b) => b.generationConfig.responseSchema.properties.lines.items.required.includes('price');
+const realFetch = window.fetch;
+let seen = null;
+let geminiReply = null;
+window.fetch = async (url, opts) => {
+  seen = { url: String(url), key: opts.headers['x-goog-api-key'], body: JSON.parse(opts.body) };
+  if (typeof geminiReply === 'function') return geminiReply(String(url));
+  return typeof geminiReply === 'string' ? new Response(geminiReply) : new Response(JSON.stringify(geminiReply));
+};
+try {
+  check('别的网址 → 403', (await call(goodBody, 'https://evil.example')).status, 403);
+  const pre = await call(null, 'https://ok.example', 'OPTIONS');
+  check('预检 OPTIONS → 204 且只开给白名单', [pre.status, pre.headers.get('Access-Control-Allow-Origin')], [204, 'https://ok.example']);
+  const noLogin = await call({ ...goodBody, session: 'abc' });
+  check('没有登录凭证 → 401 请先登录', [noLogin.status, (await noLogin.json()).message], [401, '请先登录']);
+  check('不是 JSON → 400', (await call('{oops')).status, 400);
+  check('照片不是 base64 → 400', (await call({ ...goodBody, image: '<script>' })).status, 400);
+  check('照片太大 → 413', (await call({ ...goodBody, image: 'A'.repeat(4_100_000) })).status, 413);
+  check('别的路径 → 404', (await call(goodBody, 'https://ok.example', 'POST', '/abc')).status, 404);
+
+  geminiReply = { candidates: [{ content: { parts: [{ text: JSON.stringify({ lines: [
+    { matchedItemName: '大蓝成', rawText: '大蓝成', qty: 2.4, confidence: 'high' },
+    { matchedItemName: '鲨鱼', rawText: '鲨鱼', qty: -1, price: 1000, confidence: 'whatever' },
+  ] }) }] } }] };
+  const ok = await call(goodBody);
+  const okJson = await ok.json();
+  check('正常 → 200', ok.status, 200);
+  check('清单外鱼名、负数量、超过 999.99 的单价都改成 null，把握改成 low', okJson.lines[1], { matchedItemName: null, rawText: '鲨鱼', qty: null, price: null, confidence: 'low', parts: null, row: null, writtenAmount: null });
+  check('要求回传单价', SCHEMA_HAS_PRICE(seen.body), true);
+  check('key 放在 header，不在网址里', [seen.key, seen.url.includes('test-key')], ['test-key', false]);
+  check('提示词带上候选清单和别名', seen.body.systemInstruction.parts[0].text.includes('大蓝成＝圆蓝'), true);
+  check('要求严格 JSON', seen.body.generationConfig.responseMimeType, 'application/json');
+  check('回传给前端的结果前端也接受', ocr.validateOcr(okJson, oItems).length, 2);
+
+  const okText = { candidates: [{ content: { parts: [{ text: JSON.stringify({ lines: [{ matchedItemName: '毛仔', rawText: '毛仔', qty: 1, confidence: 'high' }] }) }] } }] };
+  geminiReply = (url) => url.includes('/busy:') ? new Response('{}', { status: 503 }) : new Response(JSON.stringify(okText));
+  const fb = await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,spare' });
+  check('第一个模型太忙 → 自动换第二个', [fb.status, seen.url.includes('/spare:')], [200, true]);
+  geminiReply = () => new Response('{}', { status: 503 });
+  check('全部模型都太忙 → 502', (await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,busy2' })).status, 502);
+
+  geminiReply = { candidates: [{ content: { parts: [{ text: '这不是 JSON' }] } }] };
+  check('Gemini 回乱码 → 502', (await call(goodBody)).status, 502);
+  geminiReply = { candidates: [] };
+  check('Gemini 没有内容 → 502', (await call(goodBody)).status, 502);
+  geminiReply = 'not json at all';
+  check('Gemini 回的不是 JSON → 502', (await call(goodBody)).status, 502);
+  check('没设 key → 500，不会乱跑', (await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_API_KEY: '' })).status, 500);
+} finally {
+  window.fetch = realFetch;
+}
+
+title('Google 登录（用自己做的测试金钥模拟 Google 签名）');
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64urlJson = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
+const rsa = { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' };
+const goodKey = await crypto.subtle.generateKey(rsa, true, ['sign', 'verify']);
+const evilKey = await crypto.subtle.generateKey(rsa, true, ['sign', 'verify']);
+const pubJwk = { ...(await crypto.subtle.exportKey('jwk', goodKey.publicKey)), kid: 'k1', alg: 'RS256', use: 'sig' };
+const CLIENT = 'test-client.apps.googleusercontent.com';
+const now = Math.floor(Date.now() / 1000);
+async function googleToken(over = {}, key = goodKey.privateKey, kid = 'k1') {
+  const head = b64urlJson({ alg: 'RS256', kid, typ: 'JWT' });
+  const body = b64urlJson({ iss: 'https://accounts.google.com', aud: CLIENT, sub: '1234567890', email: 'mom@example.com', email_verified: true, name: '妈妈', iat: now, exp: now + 3600, ...over });
+  return `${head}.${body}.${b64url(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(head + '.' + body)))}`;
+}
+const genv = { ...env, GOOGLE_CLIENT_ID: CLIENT, TEST_GOOGLE_JWKS: JSON.stringify({ keys: [pubJwk] }) };
+check('正确的凭证 → 认出是谁', await worker.verifyGoogleToken(await googleToken(), genv), { sub: '1234567890', email: 'mom@example.com', name: '妈妈' });
+check('别人的金钥签的 → 拒绝', await worker.verifyGoogleToken(await googleToken({}, evilKey.privateKey), genv), null);
+check('发给别的 App 的（aud 不对）→ 拒绝', await worker.verifyGoogleToken(await googleToken({ aud: 'other.apps.googleusercontent.com' }), genv), null);
+check('不是 Google 发的（iss 不对）→ 拒绝', await worker.verifyGoogleToken(await googleToken({ iss: 'https://evil.example' }), genv), null);
+check('过期的 → 拒绝', await worker.verifyGoogleToken(await googleToken({ exp: now - 3600 }), genv), null);
+check('信箱没验证的 → 拒绝', await worker.verifyGoogleToken(await googleToken({ email_verified: false }), genv), null);
+check('找不到金钥编号 → 拒绝', await worker.verifyGoogleToken(await googleToken({}, goodKey.privateKey, 'k9'), genv), null);
+check('改过内容（签名对不上）→ 拒绝', await worker.verifyGoogleToken((await googleToken()).replace(/\.([^.]+)\./, (m, p) => '.' + b64urlJson({ ...JSON.parse(atob(p.replace(/-/g, '+').replace(/_/g, '/'))), sub: 'someone-else' }) + '.'), genv), null);
+check('乱七八糟的字 → 拒绝', await worker.verifyGoogleToken('abc.def', genv), null);
+check('没设定 App 的 Google ID → 一律拒绝', await worker.verifyGoogleToken(await googleToken(), { ...genv, GOOGLE_CLIENT_ID: '' }), null);
+const loginRes = await call({ credential: await googleToken() }, 'https://ok.example', 'POST', '/auth/google', genv);
+const loginOut = await loginRes.json();
+check('登录成功 → 拿到 43 字的登录凭证和 email', [loginRes.status, /^[A-Za-z0-9_-]{43}$/.test(loginOut.session), loginOut.email], [200, true, 'mom@example.com']);
+const badLogin = await call({ credential: await googleToken({ aud: 'x' }) }, 'https://ok.example', 'POST', '/auth/google', genv);
+check('登录失败 → 401 白话中文', [badLogin.status, (await badLogin.json()).message], [401, 'Google 登录没有成功，请再试一次']);
+
+title('手机通知（Web Push 加密和签名）');
+{
+  const u8 = (b) => new Uint8Array(b);
+  const enc = (s) => new TextEncoder().encode(s);
+  const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0)); let i = 0; for (const x of a) { o.set(x, i); i += x.length; } return o; };
+  const hk = async (salt, ikm, info, len) => u8(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']), len * 8));
+  const fromB64url = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+  // 假装是手机：自己的金钥和 auth
+  const ua = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const uaPub = u8(await crypto.subtle.exportKey('raw', ua.publicKey));
+  const auth = crypto.getRandomValues(new Uint8Array(16));
+  const msg = JSON.stringify({ title: '很晚了，该休息了', body: '测试' });
+  const body = await worker.encryptPush(msg, b64url(uaPub), b64url(auth));
+  // 照 RFC 8291 解开
+  const salt = body.slice(0, 16), rs = new DataView(body.buffer).getUint32(16), idlen = body[20], asPub = body.slice(21, 21 + idlen), cipher = body.slice(21 + idlen);
+  const shared = u8(await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('raw', asPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []) }, ua.privateKey, 256));
+  const ikm = await hk(auth, shared, cat(enc('WebPush: info\0'), uaPub, asPub), 32);
+  const cek = await hk(salt, ikm, enc('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hk(salt, ikm, enc('Content-Encoding: nonce\0'), 12);
+  let plain = null;
+  try { plain = u8(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['decrypt']), cipher)); } catch { /* 解不开 = 失败 */ }
+  check('通知内容加密后，手机照标准解得开、内容一样', [rs, idlen, plain && new TextDecoder().decode(plain.slice(0, -1)), plain && plain[plain.length - 1]], [4096, 65, msg, 2]);
+  const other = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const body2 = await worker.encryptPush(msg, b64url(u8(await crypto.subtle.exportKey('raw', other.publicKey))), b64url(auth));
+  check('每次加密都不一样（别人看不出内容）', b64url(body.slice(0, 40)) !== b64url(body2.slice(0, 40)), true);
+
+  const vk = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const vjwk = await crypto.subtle.exportKey('jwk', vk.privateKey);
+  const venv = { VAPID_PRIVATE_JWK: JSON.stringify({ kty: 'EC', crv: 'P-256', x: vjwk.x, y: vjwk.y, d: vjwk.d }), VAPID_PUBLIC_KEY: b64url(u8(await crypto.subtle.exportKey('raw', vk.publicKey))), VAPID_SUBJECT: 'https://example.test/' };
+  const hdr = await worker.vapidHeader('https://fcm.googleapis.com/fcm/send/abc', venv, Date.now());
+  const [, tok, k] = /^vapid t=([^,]+), k=(.+)$/.exec(hdr) || [];
+  const [h64, p64, s64] = tok.split('.');
+  const sigOk = await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, vk.publicKey, fromB64url(s64), enc(h64 + '.' + p64));
+  const claims = JSON.parse(new TextDecoder().decode(fromB64url(p64)));
+  check('VAPID 签名用我们的公钥验得过、发给对的推送服务', [sigOk, k === venv.VAPID_PUBLIC_KEY, claims.aud, claims.exp - Math.floor(Date.now() / 1000) > 11 * 3600], [true, true, 'https://fcm.googleapis.com', true]);
+  check('只送到 Google / Mozilla / 微软 / 苹果的推送服务', [
+    'https://fcm.googleapis.com/fcm/send/x', 'https://updates.push.services.mozilla.com/wpush/v2/x', 'https://web.push.apple.com/x',
+    'https://evil.example/x', 'http://fcm.googleapis.com/x', 'https://fcm.googleapis.com:444/x', 'https://fcm.googleapis.com.evil.example/x', 'not a url',
+  ].map((u) => worker.pushEndpointOk(u, {})), [true, true, true, false, false, false, false, false]);
+}
+
+title('白天 / 晚上 / 休息提醒');
+const at = (hh, mm = 0, day = 3) => new Date(2026, 11, day, hh, mm);
+check('时段：日出 7:10、日落 19:20（没有天气资料时）', [[5, 50], [6, 40], [7, 45], [10, 59], [11, 0], [14, 59], [17, 45], [18, 59], [19, 59], [20, 0]].map(([hh, mm]) => sky.phaseOf(at(hh, mm))),
+  ['night', 'dawn', 'dawn', 'morning', 'noon', 'noon', 'afternoon', 'sunset', 'sunset', 'night']);
+check('时段：跟着当地的日出日落', [sky.phaseOf(at(6, 30), '07:30', '19:00'), sky.phaseOf(at(17, 45), '07:30', '19:00'), sky.phaseOf(at(19, 45), '07:30', '19:00')], ['night', 'evening', 'night']);
+check('天气代码 → 画面', [0, 1, 2, 3, 45, 51, 61, 80, 63, 81, 65, 82, 95, 99, null].map((c) => sky.weatherKind(c)),
+  ['clear', 'clear', 'few', 'cloudy', 'cloudy', 'drizzle', 'drizzle', 'drizzle', 'rain', 'rain', 'heavy', 'heavy', 'storm', 'storm', 'clear']);
+check('看雨量：几乎没雨就只画阴天，有雨才下', [sky.weatherKind(80, 9), sky.weatherKind(80, 3), sky.weatherKind(80, 0.48), sky.weatherKind(61, 1), sky.weatherKind(95, 0), sky.weatherKind(95, 3), sky.weatherKind(3, 1.2), sky.weatherKind(1, 0)],
+  ['heavy', 'rain', 'cloudy', 'drizzle', 'cloudy', 'storm', 'drizzle', 'clear']);
+check('天气位置：定位四舍五入到 0.1 度、没有就用网络位置、再没有用马六甲',
+  [worker.weatherPlace({ lat: 2.234, lon: 102.25 }, {}), worker.weatherPlace({ lat: '2' }, { latitude: '3.14', longitude: '101.69' }), worker.weatherPlace({}, {})],
+  [{ lat: 2.2, lon: 102.3, src: 'gps' }, { lat: 3.1, lon: 101.7, src: 'ip' }, { lat: 2.2, lon: 102.2, src: 'default' }]);
+check('天气资料只留要用的', [worker.cleanWeather({ current: { weather_code: 95, temperature_2m: 27.3, precipitation: 4.2, cloud_cover: 100 }, daily: { sunrise: ['2026-12-06T07:08'], sunset: ['2026-12-06T19:05'] } }), worker.cleanWeather({ current: {} })],
+  [{ code: 95, temp: 27.3, rain: 4.2, cloud: 100, sunrise: '07:08', sunset: '19:05' }, null]);
+check('晚上 9 点到半夜 4:59 提醒休息', [calc.isRestTime(at(20, 59)), calc.isRestTime(at(21)), calc.isRestTime(at(2)), calc.isRestTime(at(5))], [false, true, true, false]);
+check('过了半夜还算前一晚（同一晚只提醒一次）', [calc.nightOf(at(22)), calc.nightOf(at(1, 30, 4))], ['2026-12-03', '2026-12-03']);
+check('跨月的半夜也对', calc.nightOf(new Date(2027, 0, 1, 2)), '2026-12-31');
+check('问候语', [calc.greeting(at(8)), calc.greeting(at(12)), calc.greeting(at(15)), calc.greeting(at(20)), calc.greeting(at(3))], ['早上好', '中午好', '下午好', '晚上好', '夜深了']);
+
+title('手机号 / 用户名 + 密码');
+check('手机号各种写法变成同一个', ['+60 12-345 6789', '012-3456789', '60123456789', ' 0123456789 '].map(worker.normalizeName), Array(4).fill('0123456789'));
+check('用户名不分大小写', worker.normalizeName('MaMa_01'), 'mama_01');
+check('中文用户名可以', worker.normalizeName('妈妈的账'), '妈妈的账');
+check('太短、太长、有空格、怪符号 → 不行', ['ab', 'a'.repeat(31), 'ma ma', 'mama<script>', '12345', '', null].map(worker.normalizeName), Array(7).fill(null));
+const pwh = await worker.hashPassword('abc123');
+check('密码存成 PBKDF2 哈希，没有原文', [pwh.startsWith('pbkdf2$50000$'), pwh.includes('abc123')], [true, false]);
+check('同一个密码每次的盐不一样', pwh === (await worker.hashPassword('abc123')), false);
+check('对的密码通过、错的不通过', [await worker.checkPassword('abc123', pwh), await worker.checkPassword('abc124', pwh), await worker.checkPassword('abc123', 'garbage')], [true, false, false]);
+
+const sum = document.getElementById('summary');
+sum.textContent = fail ? `有 ${fail} 项失败 ❌（通过 ${pass} 项）` : `全部通过 ✅ 共 ${pass} 项`;
+sum.className = fail ? 'bad' : 'ok';
+window.__testResult = { pass, fail };
+</script>
+</body>
+</html>

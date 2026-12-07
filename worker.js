@@ -1,0 +1,1021 @@
+// 【Claude（Anthropic）制作 · 算鱼账 第二、三阶段 + Google 登录】
+// worker.js —— Cloudflare Worker：Google 登录 + 拍照识别代理 + D1 云端同步 + 照片转存 Google Drive
+//
+// 端点（全部 POST，登录凭证只放在 body 里，绝不放网址）：
+//   /auth/google 用 Google 给的 ID 凭证换一个本 App 的登录凭证（session）
+//   /auth/logout 登出（删掉这个登录凭证）
+//   /auth/register 用「手机号或用户名 + 密码」开一本新账
+//   /auth/password 用「手机号或用户名 + 密码」登录
+//   /auth/set-login 已登录的手机给这本账设定（或改）用户名和密码；忘记密码也用这个改
+//   /auth/info   这本账现在的用户名（设定页显示）
+//   /push/subscribe   这台手机要收通知（存推送地址和要收哪几种）
+//   /push/unsubscribe 这台手机不收通知了
+//   /push/test        发一个测试通知给这台手机
+//   /feedback/send    写意见（同一个 id 重送不会多一条）；马上通知这本账开了「有人写意见」的其他手机
+//   /feedback/list    这本账的意见（最新 100 条）
+//   /feedback/done    标成处理好了 / 改回没处理
+//   /feedback/part    意见附的照片、视频：一小块一小块传上来（存在 D1）
+//   /feedback/part/get  拿回一小块（自己这本账的；管理员看得到全部）
+//   /admin/login      输入管理员口令，这台手机变成管理员（口令只放 wrangler secret ADMIN_PASSWORD）
+//   /admin/logout     这台手机不当管理员了
+//   /admin/feedback/list  管理员：看所有帐号的意见
+//   /admin/feedback/done  管理员：标任何帐号的意见处理好了
+//   定时（每小时一次）：马来西亚晚上 9 点发「该休息了」；有问题超过 1 小时发「出问题了」
+//   /ocr         拍照识别（鱼名、数量、单价）
+//   /sync/pull   拿回版本号比 since 新的资料
+//   /sync/push   上传本机改过的资料（带 baseSeq 做版本比对，先到先赢）
+//   /photo/put   照片转存到 Google Drive（经 Apps Script，按 photoId 去重）
+//   /photo/get   从 Google Drive 拿回照片（换手机恢复用）
+//
+// 身份：每个 Google 帐号一本账（family_hash = SHA-256("google:" + Google 帐号编号 sub)）
+//       用户名注册的账：family_hash = SHA-256("user:" + 随机数)，改用户名不会换账
+//       一本账可以同时用 Google 和一个用户名登录（logins 表，一本账最多一个用户名）
+//
+// 安全：
+//   Google 凭证用 Google 公开金钥验签名，并核对发给谁（aud）、谁发的（iss）、有没有过期
+//   Gemini key、Apps Script 网址和密钥只放 wrangler secret，代码里没有
+//   只接受白名单网址（ALLOWED_ORIGINS）发来的请求，其他一律 403
+//   同一个 IP 每分钟最多 60 次；登录失败或登录凭证不对连续 5 次，封锁该 IP 15 分钟
+//   同一个用户名密码错 10 次，这个用户名封锁 15 分钟（防很多 IP 一起猜）
+//   管理员口令错 10 次，管理员登录封锁 15 分钟；口令只在 wrangler secret，代码和资料库里都没有
+//   密码用 PBKDF2-SHA256 加盐存，云端没有密码原文
+//   通知用 Web Push：内容加密（RFC 8291），只送到 Google / Mozilla / 微软 / 苹果的推送服务，别的地址一律拒绝
+//   每本账每天最多识别 200 次
+//   云端只存登录凭证、IP 的 SHA-256 哈希；不写任何日志
+//   Gemini 回传的内容先在这里校验一次，前端还会再校验一次
+
+const MAX_BODY = 4_000_000;       // 请求体上限（照片 base64 后）
+const MAX_IMAGE_B64 = 3_500_000;  // 照片 base64 上限，约 2.6MB 原图
+const MAX_LINES = 60;
+const CONF = ['high', 'medium', 'low'];
+const SESSION = /^[A-Za-z0-9_-]{43}$/; // 32 字节随机数的 base64url
+const GEMINI_TIMEOUT = 18000;     // 前端整体等 20 秒，这里留 2 秒给上传和回传
+const PER_MODEL_TIMEOUT = 8000;   // 一个模型最多等几秒，卡住就换下一个
+const RATE_PER_MIN = 60;
+const FAIL_LIMIT = 5;
+const BLOCK_MS = 15 * 60 * 1000;
+const OCR_PER_DAY = 200;
+const PAGE = 200;                 // 每次拉回最多几笔
+const MAX_CHANGES = 30;           // 每次上传最多几笔（免费层每个请求最多 50 个 D1 查询）
+const TABLES = ['boats', 'items', 'receipts', 'photos'];
+const NAME_FAIL_LIMIT = 10;
+const PBKDF2_ITER = 50000;        // 免费版每次请求 CPU 时间很少，5 万次够用（另外有封锁防猜）
+const MAX_SUBS = 10;              // 每本账最多几台手机收通知
+const MAX_PUSH_PER_RUN = 40;      // 每次定时最多发几个通知（免费版每次最多 50 个对外连线）
+// 出问题的种类：多久没好、失败几次才通知；通知过的 24 小时内不再重复
+const PROBLEM_ROUTES = { '/sync/push': 'sync', '/sync/pull': 'sync', '/photo/put': 'photo', '/photo/get': 'photo', '/ocr': 'ocr' };
+const PROBLEM_TEXT = {
+  sync: ['资料传不上云端', '资料都还在手机里，照常开单。请打开算鱼账看看，或找 Claude 帮忙。'],
+  photo: ['照片存不进 Google Drive', '照片都还在手机里。可能要重新授权 Apps Script（README 第 6 节）。'],
+  ocr: ['拍照识别一直失败', '可以先手动输入。可能是 Google 换了模型，要改 GEMINI_MODEL（README 第 4 节）。'],
+};
+
+export default {
+  async fetch(request, env) {
+    const origin = request.headers.get('Origin') || '';
+    const allowed = String(env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (!allowed.includes(origin)) return new Response('forbidden', { status: 403 });
+
+    const cors = {
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Max-Age': '86400',
+      Vary: 'Origin',
+    };
+    const json = (obj, status = 200) => new Response(JSON.stringify(obj), {
+      status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...cors },
+    });
+
+    if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+    const route = ROUTES[new URL(request.url).pathname];
+    if (request.method !== 'POST' || !route) return json({ error: 'not_found' }, 404);
+    if (Number(request.headers.get('Content-Length') || 0) > MAX_BODY) return json({ error: 'too_large' }, 413);
+
+    let body;
+    try {
+      const text = await request.text();
+      if (text.length > MAX_BODY) return json({ error: 'too_large' }, 413);
+      body = JSON.parse(text);
+    } catch {
+      return json({ error: 'bad_request' }, 400);
+    }
+    if (!body || typeof body !== 'object') return json({ error: 'bad_request' }, 400);
+    const isLogin = LOGIN_ROUTES.includes(route);
+    if (!isLogin && (typeof body.session !== 'string' || !SESSION.test(body.session))) return json({ error: 'login', message: '请先登录' }, 401);
+    if (!env.DB) return json({ error: 'not_configured' }, 500);
+
+    try {
+      const now = Date.now();
+      const db = env.DB;
+      const ip = await sha256('ip:' + (request.headers.get('CF-Connecting-IP') || 'local'));
+
+      // 登录失败太多次 → 封锁 15 分钟
+      const fail = await db.prepare("SELECT window_start, count FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(ip).first();
+      if (fail && fail.count >= (Number(env.FAIL_LIMIT) || FAIL_LIMIT) && now - fail.window_start < BLOCK_MS) {
+        return json({ error: 'blocked', message: '登录失败太多次，请 15 分钟后再试' }, 429);
+      }
+      // 同一个 IP 每分钟最多 60 次
+      const minute = Math.floor(now / 60000);
+      const hits = await db.prepare(`INSERT INTO rate_limit (ip_hash, kind, window_start, count) VALUES (?1, 'req', ?2, 1)
+        ON CONFLICT (ip_hash, kind) DO UPDATE SET count = CASE WHEN window_start = ?2 THEN count + 1 ELSE 1 END, window_start = ?2
+        RETURNING count`).bind(ip, minute).first('count');
+      if (hits > (Number(env.RATE_PER_MIN) || RATE_PER_MIN)) return json({ error: 'rate', message: '太频繁了，请等一分钟再试' }, 429); // RATE_PER_MIN 只给本机测试放宽用
+
+      const addFail = () => db.prepare(`INSERT INTO rate_limit (ip_hash, kind, window_start, count) VALUES (?1, 'fail', ?2, 1)
+        ON CONFLICT (ip_hash, kind) DO UPDATE SET count = CASE WHEN ?2 - window_start > ?3 THEN 1 ELSE count + 1 END, window_start = ?2`)
+        .bind(ip, now, BLOCK_MS).run();
+      const clearFail = () => (fail ? db.prepare("DELETE FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(ip).run() : null);
+
+      if (isLogin) {
+        const [status, out] = await route(env, body, now);
+        await (status === 200 ? clearFail() : status === 401 ? addFail() : null); // 用户名被占用之类不算失败
+        return json(out, status);
+      }
+
+      // 登录凭证 → 这是哪一本账
+      const fam = await db.prepare('SELECT family_hash FROM sessions WHERE token_hash = ?').bind(await sha256('session:' + body.session)).first('family_hash');
+      if (!fam) {
+        await addFail();
+        return json({ error: 'login', message: '请重新登录' }, 401);
+      }
+      await clearFail(); // 对了就重新算
+
+      const kind = PROBLEM_ROUTES[new URL(request.url).pathname];
+      let status, out;
+      try {
+        [status, out] = await route(env, body, fam, now, request);
+      } catch (e) {
+        if (kind) await noteProblem(env, fam, kind, false, now).catch(() => {});
+        throw e;
+      }
+      // 只有云端这边的错才算坏掉；成功才算好了（照片 404 没这张、409 还没同步、429 次数用完：都不动记录）
+      const bad = status >= 500 || (kind === 'sync' && status === 400);
+      if (kind && (bad || status === 200)) await noteProblem(env, fam, kind, !bad, now).catch(() => {});
+      return json(out, status);
+    } catch {
+      return json({ error: 'server_error' }, 500); // 不回传细节，也不记日志
+    }
+  },
+
+  // 每小时跑一次（wrangler.toml 的 [triggers]）
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runCron(env, event.scheduledTime || Date.now()));
+  },
+};
+
+export async function sha256(s) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ───────── Google 登录 ─────────
+const b64urlToBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+const b64urlJson = (s) => JSON.parse(new TextDecoder().decode(b64urlToBytes(s)));
+
+// Google 的公开金钥，按 Google 给的 max-age 存在记忆体里
+let googleKeys = null;
+async function getGoogleKeys(env) {
+  if (env.TEST_GOOGLE_JWKS) return JSON.parse(env.TEST_GOOGLE_JWKS).keys; // 只给本机测试用；正式环境绝不设定
+  if (googleKeys && googleKeys.until > Date.now()) return googleKeys.keys;
+  const res = await fetch('https://www.googleapis.com/oauth2/v3/certs');
+  if (!res.ok) throw new Error('certs');
+  const maxAge = Number(/max-age=(\d+)/.exec(res.headers.get('Cache-Control') || '')?.[1]) || 3600;
+  googleKeys = { keys: (await res.json()).keys, until: Date.now() + maxAge * 1000 };
+  return googleKeys.keys;
+}
+
+// 验 Google ID 凭证（JWT）：签名、发给这个 App、Google 发的、没过期。不通过回传 null
+export async function verifyGoogleToken(token, env, now = Date.now()) {
+  if (typeof token !== 'string' || token.length > 4096) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  let header, payload;
+  try { header = b64urlJson(parts[0]); payload = b64urlJson(parts[1]); } catch { return null; }
+  if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
+  const jwk = (await getGoogleKeys(env)).find((k) => k.kid === header.kid);
+  if (!jwk) return null;
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlToBytes(parts[2]), new TextEncoder().encode(parts[0] + '.' + parts[1]));
+  if (!ok) return null;
+  const t = Math.floor(now / 1000);
+  if (!['accounts.google.com', 'https://accounts.google.com'].includes(payload.iss)) return null;
+  if (!env.GOOGLE_CLIENT_ID || payload.aud !== env.GOOGLE_CLIENT_ID) return null;
+  if (!(payload.exp > t - 60) || (payload.iat && payload.iat > t + 300)) return null; // 容许手机时间差一点
+  if (typeof payload.sub !== 'string' || !payload.sub || payload.email_verified === false) return null;
+  return { sub: payload.sub, email: String(payload.email || ''), name: String(payload.name || '') };
+}
+
+const b64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+// 开一个新的登录凭证；account 是这本账的代号（手机用来确认换帐号时不会把资料混进别本账）
+async function newSession(env, fam, now, extra = []) {
+  const session = b64url(crypto.getRandomValues(new Uint8Array(32)));
+  await env.DB.batch([
+    env.DB.prepare('INSERT OR IGNORE INTO families (family_hash, seq, created_at) VALUES (?, 0, ?)').bind(fam, now),
+    ...extra,
+    env.DB.prepare('INSERT INTO sessions (token_hash, family_hash, created_at) VALUES (?, ?, ?)').bind(await sha256('session:' + session), fam, now),
+  ]);
+  return { session, account: fam.slice(0, 16) };
+}
+
+async function authGoogleRoute(env, body, now) {
+  const who = await verifyGoogleToken(body.credential, env, now);
+  if (!who) return [401, { error: 'google', message: 'Google 登录没有成功，请再试一次' }];
+  const s = await newSession(env, await sha256('google:' + who.sub), now);
+  return [200, { ...s, email: who.email, name: who.name }];
+}
+
+// ───────── 手机号 / 用户名 + 密码 ─────────
+// 手机号：去掉空格、横线、+，60 开头换成 0（+60 12-345 6789 和 012-3456789 是同一个）
+// 用户名：不分大小写；3~30 个字，可用中文、英文、数字、. _ -
+export function normalizeName(raw) {
+  if (typeof raw !== 'string') return null;
+  const t = raw.trim().normalize('NFKC');
+  if (/^[+\d\s-]+$/.test(t)) {
+    let d = t.replace(/\D/g, '');
+    if (d.startsWith('60') && d.length >= 11) d = '0' + d.slice(2);
+    return d.length >= 9 && d.length <= 15 ? d : null;
+  }
+  const n = t.toLowerCase();
+  return /^[\p{L}\p{N}._-]{3,30}$/u.test(n) ? n : null;
+}
+const okPassword = (p) => typeof p === 'string' && p.length >= 6 && p.length <= 64;
+const BAD_NAME = { error: 'name', message: '手机号或用户名不对：手机号要 9 位以上；用户名要 3~30 个字，只能有中文、英文、数字' };
+const BAD_PW = { error: 'password', message: '密码要 6 个字以上' };
+const TAKEN = { error: 'taken', message: '这个手机号或用户名已经有人用了，请换一个' };
+
+export async function hashPassword(pw, salt = crypto.getRandomValues(new Uint8Array(16)), iter = PBKDF2_ITER) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pw), 'PBKDF2', false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter }, key, 256);
+  return `pbkdf2$${iter}$${b64url(salt)}$${b64url(new Uint8Array(bits))}`;
+}
+export async function checkPassword(pw, stored) {
+  const [kind, iter, salt] = String(stored).split('$');
+  if (kind !== 'pbkdf2' || !salt) return false;
+  const again = await hashPassword(pw, b64urlToBytes(salt), Number(iter));
+  let diff = again.length ^ stored.length; // 逐字比对，花的时间不看对了几个字
+  for (let i = 0; i < Math.min(again.length, stored.length); i++) diff |= again.charCodeAt(i) ^ stored.charCodeAt(i);
+  return diff === 0;
+}
+
+async function authRegisterRoute(env, body, now) {
+  const name = normalizeName(body.name);
+  if (!name) return [400, BAD_NAME];
+  if (!okPassword(body.password)) return [400, BAD_PW];
+  if (await env.DB.prepare('SELECT 1 FROM logins WHERE name = ?').bind(name).first()) return [409, TAKEN];
+  const fam = await sha256('user:' + b64url(crypto.getRandomValues(new Uint8Array(32))));
+  const pw = await hashPassword(body.password);
+  try {
+    const s = await newSession(env, fam, now, [env.DB.prepare('INSERT INTO logins (name, family_hash, pw, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').bind(name, fam, pw, now, now)]);
+    return [200, { ...s, loginName: name }];
+  } catch {
+    return [409, TAKEN]; // 两个人同时注册同一个名字
+  }
+}
+
+async function authPasswordRoute(env, body, now) {
+  const name = normalizeName(body.name);
+  const wrong = [401, { error: 'password', message: '手机号、用户名或密码不对' }];
+  if (!name || typeof body.password !== 'string' || body.password.length > 64) return wrong;
+  const key = await sha256('name:' + name);
+  const f = await env.DB.prepare("SELECT window_start, count FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key).first();
+  if (f && f.count >= NAME_FAIL_LIMIT && now - f.window_start < BLOCK_MS) return [429, { error: 'blocked', message: '密码错太多次，请 15 分钟后再试' }];
+  const row = await env.DB.prepare('SELECT family_hash, pw FROM logins WHERE name = ?').bind(name).first();
+  if (!row || !(await checkPassword(body.password, row.pw))) {
+    await env.DB.prepare(`INSERT INTO rate_limit (ip_hash, kind, window_start, count) VALUES (?1, 'fail', ?2, 1)
+      ON CONFLICT (ip_hash, kind) DO UPDATE SET count = CASE WHEN ?2 - window_start > ?3 THEN 1 ELSE count + 1 END, window_start = ?2`)
+      .bind(key, now, BLOCK_MS).run();
+    return wrong;
+  }
+  const extra = f ? [env.DB.prepare("DELETE FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key)] : [];
+  return [200, { ...(await newSession(env, row.family_hash, now, extra)), loginName: name }];
+}
+
+// 已登录：给这本账设定（或改）用户名和密码。一本账只有一个用户名，设新的，旧的就不能用了
+async function setLoginRoute(env, body, fam, now) {
+  const name = normalizeName(body.name);
+  if (!name) return [400, BAD_NAME];
+  if (!okPassword(body.password)) return [400, BAD_PW];
+  const owner = await env.DB.prepare('SELECT family_hash FROM logins WHERE name = ?').bind(name).first('family_hash');
+  if (owner && owner !== fam) return [409, TAKEN];
+  const pw = await hashPassword(body.password);
+  try {
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM logins WHERE family_hash = ? AND name <> ?').bind(fam, name),
+      env.DB.prepare(`INSERT INTO logins (name, family_hash, pw, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?4)
+        ON CONFLICT (name) DO UPDATE SET pw = ?3, updated_at = ?4 WHERE logins.family_hash = ?2`).bind(name, fam, pw, now),
+    ]);
+  } catch {
+    return [409, TAKEN];
+  }
+  return [200, { loginName: name }];
+}
+
+async function infoRoute(env, body, fam) {
+  const name = await env.DB.prepare('SELECT name FROM logins WHERE family_hash = ?').bind(fam).first('name');
+  return [200, { loginName: name || null, account: fam.slice(0, 16) }];
+}
+
+async function logoutRoute(env, body) {
+  const h = await sha256('session:' + body.session);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(h),
+    env.DB.prepare('DELETE FROM push_subs WHERE session_hash = ?').bind(h), // 登出的手机不再收通知
+    env.DB.prepare('DELETE FROM admins WHERE session_hash = ?').bind(h),
+  ]);
+  return [200, { ok: true }];
+}
+
+// ───────── 出问题记录 ─────────
+async function noteProblem(env, fam, kind, ok, now) {
+  if (ok) return env.DB.prepare('DELETE FROM problems WHERE family_hash = ? AND kind = ?').bind(fam, kind).run();
+  return env.DB.prepare(`INSERT INTO problems (family_hash, kind, since, count, notified_at) VALUES (?, ?, ?, 1, NULL)
+    ON CONFLICT (family_hash, kind) DO UPDATE SET count = count + 1`).bind(fam, kind, now).run();
+}
+
+// ───────── 手机通知（Web Push）─────────
+// 只送到这些推送服务（防止被拿来连到别的地方）
+const PUSH_HOSTS = [/^fcm\.googleapis\.com$/, /^([\w-]+\.)*push\.services\.mozilla\.com$/, /^([\w-]+\.)*notify\.windows\.com$/, /^([\w-]+\.)*push\.apple\.com$/];
+export function pushEndpointOk(endpoint, env) {
+  let u;
+  try { u = new URL(endpoint); } catch { return false; }
+  if (env.TEST_PUSH_ORIGIN && u.origin === env.TEST_PUSH_ORIGIN) return true; // 只给本机测试用；正式环境绝不设定
+  return u.protocol === 'https:' && !u.port && PUSH_HOSTS.some((re) => re.test(u.hostname));
+}
+const b64urlBytes = (s) => b64urlToBytes(String(s));
+const concat = (...arrs) => {
+  const out = new Uint8Array(arrs.reduce((n, a) => n + a.length, 0));
+  let i = 0;
+  for (const a of arrs) { out.set(a, i); i += a.length; }
+  return out;
+};
+const utf8 = (s) => new TextEncoder().encode(s);
+async function hkdf(salt, ikm, info, len) {
+  const key = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, key, len * 8));
+}
+
+// RFC 8291 + RFC 8188（aes128gcm）：只有那台手机解得开
+export async function encryptPush(payload, p256dh, auth) {
+  const uaPublic = b64urlBytes(p256dh);
+  const authSecret = b64urlBytes(auth);
+  if (uaPublic.length !== 65 || authSecret.length !== 16) throw new Error('bad keys');
+  const uaKey = await crypto.subtle.importKey('raw', uaPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const as = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, as.privateKey, 256));
+  const ikm = await hkdf(authSecret, shared, concat(utf8('WebPush: info\0'), uaPublic, asPublic), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, utf8('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hkdf(salt, ikm, utf8('Content-Encoding: nonce\0'), 12);
+  const key = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, key, concat(utf8(payload), new Uint8Array([2]))));
+  return concat(salt, new Uint8Array([0, 0, 16, 0]), new Uint8Array([65]), asPublic, cipher); // 记录大小 4096
+}
+
+// VAPID：用我们的私钥签一张 12 小时有效的证明，推送服务才肯送
+export async function vapidHeader(endpoint, env, now = Date.now()) {
+  const jwk = JSON.parse(env.VAPID_PRIVATE_JWK);
+  const key = await crypto.subtle.importKey('jwk', { ...jwk, key_ops: ['sign'] }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const enc = (o) => b64url(utf8(JSON.stringify(o)));
+  const unsigned = enc({ typ: 'JWT', alg: 'ES256' }) + '.' + enc({ aud: new URL(endpoint).origin, exp: Math.floor(now / 1000) + 12 * 3600, sub: env.VAPID_SUBJECT });
+  const sig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, utf8(unsigned)));
+  return `vapid t=${unsigned}.${b64url(sig)}, k=${env.VAPID_PUBLIC_KEY}`;
+}
+
+// 发一个通知；回传 true 成功 / 'gone' 这台手机已经不收了 / false 暂时失败
+export async function sendPush(env, sub, msg, ttl = 3600) {
+  if (!env.VAPID_PRIVATE_JWK || !env.VAPID_PUBLIC_KEY || !pushEndpointOk(sub.endpoint, env)) return false;
+  const body = await encryptPush(JSON.stringify(msg), sub.p256dh, sub.auth);
+  const res = await fetch(sub.endpoint, {
+    method: 'POST',
+    headers: { Authorization: await vapidHeader(sub.endpoint, env), 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', TTL: String(ttl), Urgency: 'normal' },
+    body,
+  });
+  if (res.status === 404 || res.status === 410) return 'gone';
+  return res.ok;
+}
+
+const PREF_KEYS = ['rest', 'problems', 'feedback'];
+function cleanPrefs(p) {
+  const out = {};
+  for (const k of PREF_KEYS) out[k] = p && p[k] ? 1 : 0;
+  return out;
+}
+function cleanSub(b) {
+  const s = b && b.subscription;
+  if (!s || typeof s.endpoint !== 'string' || s.endpoint.length > 1000 || !s.keys) return null;
+  const { p256dh, auth } = s.keys;
+  if (typeof p256dh !== 'string' || !/^[\w-]{80,100}$/.test(p256dh) || typeof auth !== 'string' || !/^[\w-]{16,32}$/.test(auth)) return null;
+  return { endpoint: s.endpoint, p256dh, auth };
+}
+
+async function pushSubscribeRoute(env, body, fam, now) {
+  const sub = cleanSub(body);
+  if (!sub || !pushEndpointOk(sub.endpoint, env)) return [400, { error: 'bad_request' }];
+  const prefs = JSON.stringify(cleanPrefs(body.prefs));
+  const eh = await sha256('push:' + sub.endpoint);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO push_subs (endpoint_hash, family_hash, session_hash, endpoint, p256dh, auth, prefs, created_at, updated_at, fails)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, 0)
+      ON CONFLICT (endpoint_hash) DO UPDATE SET family_hash = ?2, session_hash = ?3, p256dh = ?5, auth = ?6, prefs = ?7, updated_at = ?8, fails = 0`)
+      .bind(eh, fam, await sha256('session:' + body.session), sub.endpoint, sub.p256dh, sub.auth, prefs, now),
+    // 一本账最多 MAX_SUBS 台，旧的先拿掉
+    env.DB.prepare(`DELETE FROM push_subs WHERE family_hash = ?1 AND endpoint_hash NOT IN
+      (SELECT endpoint_hash FROM push_subs WHERE family_hash = ?1 ORDER BY updated_at DESC LIMIT ${MAX_SUBS})`).bind(fam),
+  ]);
+  return [200, { ok: true }];
+}
+
+async function pushUnsubscribeRoute(env, body, fam) {
+  if (typeof body.endpoint !== 'string') return [400, { error: 'bad_request' }];
+  await env.DB.prepare('DELETE FROM push_subs WHERE endpoint_hash = ? AND family_hash = ?').bind(await sha256('push:' + body.endpoint), fam).run();
+  return [200, { ok: true }];
+}
+
+async function pushTestRoute(env, body, fam) {
+  if (typeof body.endpoint !== 'string') return [400, { error: 'bad_request' }];
+  const sub = await env.DB.prepare('SELECT endpoint, p256dh, auth FROM push_subs WHERE endpoint_hash = ? AND family_hash = ?')
+    .bind(await sha256('push:' + body.endpoint), fam).first();
+  if (!sub) return [404, { error: 'no_sub', message: '这台手机还没开通知' }];
+  let r;
+  try { r = await sendPush(env, sub, { title: '算鱼账 测试通知', body: '收到这个，通知就设定好了。', tag: 'test' }, 600); } catch { r = false; }
+  return r === true ? [200, { ok: true }] : [502, { error: 'push_failed', message: '通知发不出去，请再试一次' }];
+}
+
+// ───────── 意见箱 ─────────
+const FEEDBACK_TAGS = ['字太小', '看不懂', '算错钱', '拍照认不出', '太慢', '按错了', '其他'];
+const FB_ID = /^[\w-]{8,64}$/;
+// 意见附的照片、视频：存在 D1，一个文件切成很多块（每块 base64 约 1.6MB：D1 一行最多 2MB，请求最多 4MB）
+// 存 base64 文字、不解码：免费版每次请求的 CPU 时间很少
+const FB_PART = 1_200_000;  // 每块原本几个字节（跟 sync.js 的一样）
+const FB_MAX_PARTS = 45;           // 一个文件最多约 54MB
+const FB_MAX_FILES = 3;
+const FB_PARTS_PER_DAY = 300;      // 每本账每天最多传几块（约 360MB）
+const FB_MIMES = ['image/jpeg', 'video/mp4', 'video/quicktime', 'video/webm'];
+const isB64 = (s) => typeof s === 'string' && s.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(s);
+
+export function cleanFiles(list) {
+  if (list == null) return [];
+  if (!Array.isArray(list) || list.length > FB_MAX_FILES) return null;
+  const out = [];
+  for (const f of list) {
+    if (!f || !FB_ID.test(f.id ?? '') || !FB_MIMES.includes(f.mime) || !Number.isInteger(f.parts) || f.parts < 1 || f.parts > FB_MAX_PARTS
+      || !Number.isInteger(f.bytes) || f.bytes <= FB_PART * (f.parts - 1) || f.bytes > FB_PART * f.parts) return null;
+    out.push({ id: f.id, mime: f.mime, parts: f.parts, bytes: f.bytes });
+  }
+  return new Set(out.map((f) => f.id)).size === out.length ? out : null;
+}
+
+export function cleanFeedback(b) {
+  if (!b || !FB_ID.test(b.id ?? '')) return null;
+  const text = typeof b.text === 'string' ? b.text.trim().slice(0, 1000) : '';
+  const tags = Array.isArray(b.tags) ? [...new Set(b.tags.filter((t) => FEEDBACK_TAGS.includes(t)))] : [];
+  const files = cleanFiles(b.files);
+  if (!files || (!text && !tags.length && !files.length)) return null;
+  const c = b.context && typeof b.context === 'object' ? b.context : {};
+  const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : '');
+  const context = { version: str(c.version, 20), page: str(c.page, 30), device: str(c.device, 200), from: str(c.from, 40), writtenAt: Number.isSafeInteger(c.writtenAt) ? c.writtenAt : null };
+  if (files.length) context.files = files;
+  return { id: b.id, text, tags, context };
+}
+
+async function feedbackPartRoute(env, body, fam, now) {
+  const { fbId, fileId, part, data } = body;
+  if (!FB_ID.test(fbId ?? '') || !FB_ID.test(fileId ?? '') || !Number.isInteger(part) || part < 0 || part >= FB_MAX_PARTS
+    || !isB64(data) || data.length > Math.ceil(FB_PART / 3) * 4) return [400, { error: 'bad_request' }];
+  const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM feedback_files WHERE family_hash = ? AND created_at > ?').bind(fam, now - 86400000).first('n');
+  if (n >= FB_PARTS_PER_DAY) return [429, { error: 'too_many', message: '今天传的照片、视频太多了，明天再试' }];
+  await env.DB.prepare(`INSERT INTO feedback_files (family_hash, file_id, part, feedback_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT (family_hash, file_id, part) DO UPDATE SET data = excluded.data, feedback_id = excluded.feedback_id`).bind(fam, fileId, part, fbId, data, now).run();
+  return [200, { ok: true }];
+}
+
+async function feedbackPartGetRoute(env, body, fam) {
+  const { fileId, part } = body;
+  if (!FB_ID.test(fileId ?? '') || !Number.isInteger(part) || part < 0 || part >= FB_MAX_PARTS) return [400, { error: 'bad_request' }];
+  const admin = (await isAdmin(env, body)) ? 1 : 0;
+  const row = await env.DB.prepare('SELECT data FROM feedback_files WHERE file_id = ?1 AND part = ?2 AND (family_hash = ?3 OR ?4 = 1) LIMIT 1')
+    .bind(fileId, part, fam, admin).first();
+  return row ? [200, { data: row.data }] : [404, { error: 'not_found' }];
+}
+
+async function feedbackSendRoute(env, body, fam, now) {
+  const fb = cleanFeedback(body);
+  if (!fb) return [400, { error: 'bad_request' }];
+  if (fb.context.files) { // 照片、视频每一块都要先传上来
+    const got = (await env.DB.prepare('SELECT file_id, COUNT(*) AS n FROM feedback_files WHERE family_hash = ? AND feedback_id = ? GROUP BY file_id')
+      .bind(fam, fb.id).all()).results;
+    if (!fb.context.files.every((f) => got.some((g) => g.file_id === f.id && g.n === f.parts))) return [409, { error: 'files_missing' }];
+  }
+  const res = await env.DB.prepare(`INSERT OR IGNORE INTO feedback (id, family_hash, created_at, text, tags, context, done, done_at)
+    VALUES (?, ?, ?, ?, ?, ?, 0, NULL)`).bind(fb.id, fam, now, fb.text, JSON.stringify(fb.tags), JSON.stringify(fb.context)).run();
+  if (res.meta.changes === 1) {
+    // 通知这本账的其他手机（写意见的这台不用）
+    const me = await sha256('session:' + body.session);
+    const subs = (await env.DB.prepare(`SELECT DISTINCT endpoint_hash, endpoint, p256dh, auth FROM push_subs
+      WHERE session_hash <> ?2 AND json_extract(prefs, '$.feedback') = 1
+        AND (family_hash = ?1 OR session_hash IN (SELECT session_hash FROM admins)) LIMIT 20`).bind(fam, me).all()).results;
+    const nf = fb.context.files?.length;
+    const line = [fb.tags.join('、'), fb.text].filter(Boolean).join('：') + (nf ? `（附 ${nf} 个照片/视频）` : '');
+    const title = fb.context.from ? `${fb.context.from} 写了意见` : '有新的意见';
+    for (const sub of subs) {
+      let r;
+      try { r = await sendPush(env, sub, { title, body: line.slice(0, 120), tag: 'feedback-' + fb.id, url: './#/feedback' }, 7 * 86400); } catch { r = false; }
+      if (r === 'gone') await env.DB.prepare('DELETE FROM push_subs WHERE endpoint_hash = ?').bind(sub.endpoint_hash).run();
+    }
+  }
+  return [200, { ok: true }];
+}
+
+async function feedbackListRoute(env, body, fam) {
+  const rows = (await env.DB.prepare('SELECT id, created_at, text, tags, context, done, done_at FROM feedback WHERE family_hash = ? ORDER BY created_at DESC LIMIT 100')
+    .bind(fam).all()).results;
+  return [200, { items: rows.map((r) => ({ id: r.id, createdAt: r.created_at, text: r.text, tags: JSON.parse(r.tags), context: JSON.parse(r.context), done: r.done, doneAt: r.done_at })) }];
+}
+
+async function feedbackDoneRoute(env, body, fam, now) {
+  if (!FB_ID.test(body.id ?? '')) return [400, { error: 'bad_request' }];
+  const done = body.done ? 1 : 0;
+  const res = await env.DB.prepare('UPDATE feedback SET done = ?, done_at = ? WHERE id = ? AND family_hash = ?').bind(done, done ? now : null, body.id, fam).run();
+  return res.meta.changes ? [200, { ok: true }] : [404, { error: 'not_found' }];
+}
+
+// ───────── 管理员 ─────────
+// 口令放在 wrangler secret ADMIN_PASSWORD（自己在电脑上打，代码和资料库里都没有）
+// 口令对了，这台手机的登录凭证记进 admins 表；登出就不再是管理员
+const isAdmin = async (env, body) => !!(await env.DB.prepare('SELECT 1 FROM admins WHERE session_hash = ?').bind(await sha256('session:' + body.session)).first());
+async function sameSecret(a, b) { // 先做哈希再逐字比，花的时间不看对了几个字
+  const [x, y] = await Promise.all([sha256('admin:' + a), sha256('admin:' + b)]);
+  let d = 0;
+  for (let i = 0; i < x.length; i++) d |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return d === 0;
+}
+
+async function adminLoginRoute(env, body, fam, now) {
+  if (!env.ADMIN_PASSWORD) return [503, { error: 'no_admin', message: '还没设定管理员口令（要先在电脑上设定）' }];
+  const key = await sha256('name:@admin');
+  const f = await env.DB.prepare("SELECT window_start, count FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key).first();
+  if (f && f.count >= NAME_FAIL_LIMIT && now - f.window_start < BLOCK_MS) return [429, { error: 'blocked', message: '口令错太多次，请 15 分钟后再试' }];
+  const ok = typeof body.password === 'string' && body.password.length <= 128 && (await sameSecret(body.password, env.ADMIN_PASSWORD));
+  if (!ok) {
+    await env.DB.prepare(`INSERT INTO rate_limit (ip_hash, kind, window_start, count) VALUES (?1, 'fail', ?2, 1)
+      ON CONFLICT (ip_hash, kind) DO UPDATE SET count = CASE WHEN ?2 - window_start > ?3 THEN 1 ELSE count + 1 END, window_start = ?2`)
+      .bind(key, now, BLOCK_MS).run();
+    return [401, { error: 'password', message: '管理员口令不对' }];
+  }
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key),
+    env.DB.prepare('INSERT OR REPLACE INTO admins (session_hash, created_at) VALUES (?, ?)').bind(await sha256('session:' + body.session), now),
+  ]);
+  return [200, { admin: true }];
+}
+
+async function adminLogoutRoute(env, body) {
+  await env.DB.prepare('DELETE FROM admins WHERE session_hash = ?').bind(await sha256('session:' + body.session)).run();
+  return [200, { admin: false }];
+}
+
+const NOT_ADMIN = [403, { error: 'not_admin', message: '这台手机不是管理员' }];
+
+async function adminFeedbackListRoute(env, body) {
+  if (!(await isAdmin(env, body))) return NOT_ADMIN;
+  const rows = (await env.DB.prepare(`SELECT f.id, f.family_hash, f.created_at, f.text, f.tags, f.context, f.done, f.done_at,
+      (SELECT name FROM logins WHERE logins.family_hash = f.family_hash) AS login_name
+    FROM feedback f ORDER BY f.created_at DESC LIMIT 200`).all()).results;
+  return [200, {
+    items: rows.map((r) => {
+      const context = JSON.parse(r.context);
+      return {
+        id: r.id, createdAt: r.created_at, text: r.text, tags: JSON.parse(r.tags), context, done: r.done, doneAt: r.done_at,
+        account: r.family_hash.slice(0, 16), from: context.from || r.login_name || '帐号 ' + r.family_hash.slice(0, 4),
+      };
+    }),
+  }];
+}
+
+async function adminFeedbackDoneRoute(env, body, fam, now) {
+  if (!(await isAdmin(env, body))) return NOT_ADMIN;
+  if (!FB_ID.test(body.id ?? '')) return [400, { error: 'bad_request' }];
+  const done = body.done ? 1 : 0;
+  const res = await env.DB.prepare('UPDATE feedback SET done = ?, done_at = ? WHERE id = ?').bind(done, done ? now : null, body.id).run();
+  return res.meta.changes ? [200, { ok: true }] : [404, { error: 'not_found' }];
+}
+
+// ───────── 定时：晚上 9 点提醒休息、出问题通知 ─────────
+export async function runCron(env, now) {
+  const hourMY = Number(env.TEST_CRON_HOUR ?? new Date(now + 8 * 3600000).getUTCHours()); // TEST_CRON_HOUR 只给本机测试用
+  const jobs = [];
+  if (hourMY === 21) {
+    const subs = (await env.DB.prepare("SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE json_extract(prefs, '$.rest') = 1").all()).results;
+    for (const s of subs) jobs.push([s, { title: '很晚了，该休息了', body: '今天辛苦了！资料都存好了，明天再算也可以。', tag: 'rest', url: './#/home' }, 3 * 3600]);
+  }
+  const probs = (await env.DB.prepare(`SELECT family_hash, kind FROM problems
+    WHERE count >= 3 AND since <= ?1 AND (notified_at IS NULL OR notified_at <= ?2)`).bind(now - 3600000, now - 86400000).all()).results;
+  for (const p of probs) {
+    const [title, text] = PROBLEM_TEXT[p.kind] || ['算鱼账出问题了', '请打开算鱼账看看。'];
+    const subs = (await env.DB.prepare("SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE family_hash = ? AND json_extract(prefs, '$.problems') = 1")
+      .bind(p.family_hash).all()).results;
+    for (const s of subs) jobs.push([s, { title, body: text, tag: 'problem-' + p.kind, url: './#/settings' }, 24 * 3600]);
+    await env.DB.prepare('UPDATE problems SET notified_at = ? WHERE family_hash = ? AND kind = ?').bind(now, p.family_hash, p.kind).run();
+  }
+  let sent = 0;
+  for (const [s, msg, ttl] of jobs.slice(0, MAX_PUSH_PER_RUN)) {
+    let r;
+    try { r = await sendPush(env, s, msg, ttl); } catch { r = false; }
+    if (r === true) { sent++; continue; }
+    // 手机已经不收（卸载、关掉通知）或连续失败 10 次：拿掉
+    await env.DB.prepare(r === 'gone' ? 'DELETE FROM push_subs WHERE endpoint_hash = ?'
+      : 'UPDATE push_subs SET fails = fails + 1 WHERE endpoint_hash = ?').bind(s.endpoint_hash).run();
+  }
+  const oldDay = new Date(now + 8 * 3600000 - 7 * 86400000).toISOString().slice(0, 10);
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM push_subs WHERE fails >= 10'),
+    env.DB.prepare('DELETE FROM feedback_files WHERE created_at < ? AND feedback_id NOT IN (SELECT id FROM feedback)').bind(now - 86400000),
+    env.DB.prepare("DELETE FROM rate_limit WHERE (kind = 'req' AND window_start < ?) OR (kind = 'fail' AND window_start < ?)").bind(Math.floor(now / 60000) - 5, now - BLOCK_MS),
+    env.DB.prepare('DELETE FROM ocr_usage WHERE day < ?').bind(oldDay),
+  ]);
+  return { sent, jobs: jobs.length };
+}
+
+const LOGIN_ROUTES = [authGoogleRoute, authRegisterRoute, authPasswordRoute];
+const ROUTES = {
+  '/auth/google': authGoogleRoute,
+  '/auth/register': authRegisterRoute,
+  '/auth/password': authPasswordRoute,
+  '/auth/set-login': setLoginRoute,
+  '/auth/info': infoRoute,
+  '/auth/logout': logoutRoute,
+  '/push/subscribe': pushSubscribeRoute,
+  '/push/unsubscribe': pushUnsubscribeRoute,
+  '/push/test': pushTestRoute,
+  '/feedback/send': feedbackSendRoute,
+  '/feedback/list': feedbackListRoute,
+  '/feedback/done': feedbackDoneRoute,
+  '/feedback/part': feedbackPartRoute,
+  '/feedback/part/get': feedbackPartGetRoute,
+  '/admin/login': adminLoginRoute,
+  '/admin/logout': adminLogoutRoute,
+  '/admin/feedback/list': adminFeedbackListRoute,
+  '/admin/feedback/done': adminFeedbackDoneRoute,
+  '/ocr': ocrRoute,
+  '/sync/pull': pullRoute,
+  '/sync/push': pushRoute,
+  '/photo/put': photoPutRoute,
+  '/photo/get': photoGetRoute,
+  '/weather': weatherRoute,
+};
+
+// ───────── 天气（只给背景画面用） ─────────
+// 位置：手机给了定位（已经四舍五入到约 10 公里）就用；没有就用 Cloudflare 按网络大概猜的位置；再没有就用马六甲
+// 问 Open-Meteo（免费、不用 key）；同一个格子 15 分钟内只问一次（Cloudflare 帮忙缓存）；位置不存进资料库
+export function weatherPlace(body, cf) {
+  const ok = (a, b) => typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a) <= 90 && Math.abs(b) <= 180;
+  const r = (v) => Math.round(v * 10) / 10;
+  if (ok(body?.lat, body?.lon)) return { lat: r(body.lat), lon: r(body.lon), src: 'gps' };
+  const lat = Number(cf?.latitude), lon = Number(cf?.longitude);
+  if (cf?.latitude != null && ok(lat, lon)) return { lat: r(lat), lon: r(lon), src: 'ip' };
+  return { lat: 2.2, lon: 102.2, src: 'default' };
+}
+
+export function cleanWeather(d) {
+  const c = d?.current;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const hm = (v) => (typeof v === 'string' && /T\d\d:\d\d/.test(v) ? v.slice(11, 16) : null);
+  if (!Number.isInteger(c?.weather_code)) return null;
+  return { code: c.weather_code, temp: num(c.temperature_2m), rain: num(c.precipitation), cloud: num(c.cloud_cover), sunrise: hm(d?.daily?.sunrise?.[0]), sunset: hm(d?.daily?.sunset?.[0]) };
+}
+
+async function weatherRoute(env, body, fam, now, request) {
+  const p = weatherPlace(body, request?.cf);
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&current=weather_code,temperature_2m,precipitation,cloud_cover&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
+  let w = null;
+  try {
+    const res = await fetch(url, { cf: { cacheTtl: 900, cacheEverything: true } });
+    if (res.ok) w = cleanWeather(await res.json());
+  } catch { /* 拿不到就算了 */ }
+  if (!w) return [502, { error: 'weather' }];
+  return [200, { ...w, src: p.src }];
+}
+
+// ───────── 识别 ─────────
+async function ocrRoute(env, body, fam, now) {
+  const input = checkInput(body);
+  if (!input) return [400, { error: 'bad_request' }];
+  if (!env.GEMINI_API_KEY) return [500, { error: 'not_configured' }];
+  const day = new Date(now + 8 * 3600000).toISOString().slice(0, 10); // 马来西亚时间的日期
+  const used = await env.DB.prepare(`INSERT INTO ocr_usage (family_hash, day, count) VALUES (?, ?, 1)
+    ON CONFLICT (family_hash, day) DO UPDATE SET count = count + 1 RETURNING count`).bind(fam, day).first('count');
+  if (used > OCR_PER_DAY) return [429, { error: 'quota', message: `今天的拍照识别次数用完了（每天 ${OCR_PER_DAY} 次），请先用手动输入，明天再拍` }];
+  try {
+    return [200, await callGemini(env, input)];
+  } catch (e) {
+    // Google 免费版每个模型每天有次数（马来西亚下午 3、4 点重新算）；全部用完要讲清楚，不要只说认不出
+    if (e.quota) return [429, { error: 'google_quota', message: '今天的拍照识别次数用完了，请先手动输入。明天下午 4 点左右会恢复。' }];
+    return [502, { error: 'ocr_failed' }];
+  }
+}
+
+// ───────── 同步：拉 ─────────
+// 每张表各拿 PAGE 笔再合起来按 seq 排，取前 PAGE 笔 —— 这样不会漏掉任何一笔
+async function pullRoute(env, body, fam) {
+  const since = Number.isSafeInteger(body.since) && body.since >= 0 ? body.since : 0;
+  const parts = await env.DB.batch(TABLES.map((t) => env.DB.prepare(
+    `SELECT id, data, seq, server_updated_at, deleted${t === 'photos' ? ', drive_file_id' : ''} FROM ${t} WHERE family_hash = ? AND seq > ? ORDER BY seq LIMIT ?`,
+  ).bind(fam, since, PAGE)));
+  const all = [];
+  parts.forEach((p, i) => p.results.forEach((r) => all.push({
+    tbl: TABLES[i], id: r.id, seq: r.seq, serverUpdatedAt: r.server_updated_at, deleted: r.deleted,
+    data: JSON.parse(r.data), ...(TABLES[i] === 'photos' ? { cloudFileId: r.drive_file_id ?? null } : {}),
+  })));
+  all.sort((a, b) => a.seq - b.seq);
+  const rows = all.slice(0, PAGE);
+  const more = all.length > PAGE || parts.some((p) => p.results.length === PAGE);
+  return [200, { rows, cursor: rows.length ? rows[rows.length - 1].seq : since, more }];
+}
+
+// ───────── 同步：推 ─────────
+// 每张表要额外存的栏位（从资料里取出来）
+const EXTRA = {
+  boats: () => [],
+  items: (d) => [['boat_id', String(d.boatId ?? '')]],
+  receipts: (d) => [['boat_id', String(d.boatId ?? '')], ['date', String(d.date ?? '')]],
+  photos: (d) => [['receipt_id', d.receiptId ?? null], ['bytes', Number(d.bytes) || 0], ['mime', String(d.mime ?? '')]],
+};
+
+export function checkChanges(changes) {
+  if (!Array.isArray(changes) || !changes.length || changes.length > MAX_CHANGES) return false;
+  return changes.every((c) => c && TABLES.includes(c.tbl) && typeof c.id === 'string' && c.id.length > 0 && c.id.length <= 64
+    && (c.baseSeq === null || Number.isSafeInteger(c.baseSeq)) && (c.deleted === 0 || c.deleted === 1)
+    && c.data && typeof c.data === 'object' && !Array.isArray(c.data) && JSON.stringify(c.data).length <= 50000);
+}
+
+// 版本比对写在 SQL 里：只有云端现在的 seq 等于手机记得的 baseSeq 才写（新资料 baseSeq 是 null，云端已有就不写）
+// 拿版本号和写入放在同一个批次（同一个交易）里，拉的人不会看到「版本号先跳、资料后到」而漏资料
+async function pushRoute(env, body, fam, now) {
+  const changes = body.changes;
+  if (!checkChanges(changes)) return [400, { error: 'bad_request' }];
+  const db = env.DB;
+  const n = changes.length;
+  const stmts = [db.prepare('UPDATE families SET seq = seq + ? WHERE family_hash = ?').bind(n, fam)];
+  changes.forEach((c, k) => {
+    const extra = EXTRA[c.tbl](c.data);
+    const cols = ['family_hash', 'id', ...extra.map((e) => e[0]), 'data', 'seq', 'server_updated_at', 'deleted'];
+    const vals = ['?', '?', ...extra.map(() => '?'), '?', '(SELECT seq FROM families WHERE family_hash = ?) - ? + ?', '?', '?'];
+    const sets = [...extra.map((e) => e[0]), 'data', 'seq', 'server_updated_at', 'deleted'].map((col) => `${col} = excluded.${col}`);
+    stmts.push(db.prepare(`INSERT INTO ${c.tbl} (${cols.join(', ')}) VALUES (${vals.join(', ')})
+      ON CONFLICT (family_hash, id) DO UPDATE SET ${sets.join(', ')} WHERE ${c.tbl}.seq IS ?`)
+      .bind(fam, c.id, ...extra.map((e) => e[1]), JSON.stringify(c.data), fam, n, k + 1, now, c.deleted, c.baseSeq));
+  });
+  stmts.push(db.prepare('SELECT seq FROM families WHERE family_hash = ?').bind(fam));
+  const res = await db.batch(stmts);
+  const top = res[res.length - 1].results[0].seq;
+  const results = [];
+  const lost = [];
+  changes.forEach((c, k) => {
+    if (res[k + 1].meta.changes === 1) results.push({ tbl: c.tbl, id: c.id, ok: true, seq: top - n + k + 1, serverUpdatedAt: now });
+    else { results.push({ tbl: c.tbl, id: c.id, ok: false }); lost.push(c); }
+  });
+  // 被挤掉的：把云端现在的版本一起回传，手机改用云端版本，自己那份另存
+  for (const t of TABLES) {
+    const ids = lost.filter((c) => c.tbl === t).map((c) => c.id);
+    if (!ids.length) continue;
+    const rows = await db.prepare(`SELECT id, data, seq, server_updated_at, deleted${t === 'photos' ? ', drive_file_id' : ''} FROM ${t}
+      WHERE family_hash = ? AND id IN (${ids.map(() => '?').join(', ')})`).bind(fam, ...ids).all();
+    for (const r of rows.results) {
+      const x = results.find((y) => y.tbl === t && y.id === r.id);
+      x.server = { tbl: t, id: r.id, seq: r.seq, serverUpdatedAt: r.server_updated_at, deleted: r.deleted, data: JSON.parse(r.data), ...(t === 'photos' ? { cloudFileId: r.drive_file_id ?? null } : {}) };
+    }
+  }
+  return [200, { results }];
+}
+
+// ───────── 照片 ↔ Google Drive ─────────
+const isId = (s) => typeof s === 'string' && /^[\w-]{1,64}$/.test(s);
+
+async function bridge(env, payload) {
+  if (!env.BRIDGE_URL || !env.BRIDGE_SECRET) throw new Error('bridge not configured');
+  const res = await fetch(env.BRIDGE_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' }, // Apps Script 读不到请求头，密钥放 body
+    body: JSON.stringify({ secret: env.BRIDGE_SECRET, ...payload }),
+    redirect: 'follow',
+  });
+  const out = await res.json();
+  if (!out || out.ok !== true) throw new Error('bridge');
+  return out;
+}
+
+async function photoPutRoute(env, body, fam, now) {
+  const { photoId, folder, name, image } = body;
+  if (!isId(photoId) || typeof folder !== 'string' || !/^\d{4}-\d{2}$/.test(folder) || typeof name !== 'string' || name.length > 120 || !name.includes(photoId)
+    || typeof image !== 'string' || !image || image.length > MAX_IMAGE_B64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(image)) return [400, { error: 'bad_request' }];
+  const row = await env.DB.prepare('SELECT drive_file_id, seq, server_updated_at FROM photos WHERE family_hash = ? AND id = ?').bind(fam, photoId).first();
+  if (!row) return [409, { error: 'not_synced' }]; // 照片资料要先同步上来
+  if (row.drive_file_id) return [200, { fileId: row.drive_file_id, seq: row.seq, serverUpdatedAt: row.server_updated_at }]; // 已经传过，不重复
+  let out;
+  try {
+    out = await bridge(env, { action: 'put', photoId, folder, name: name.replace(/[\\/:*?"<>|]/g, ''), mime: 'image/jpeg', dataBase64: image });
+  } catch {
+    return [502, { error: 'photo_failed' }];
+  }
+  if (!isId(out.fileId)) return [502, { error: 'photo_failed' }];
+  // 写回 fileId 并给新版本号，别的手机下次拉资料就知道这张照片在云端了
+  const res = await env.DB.batch([
+    env.DB.prepare('UPDATE families SET seq = seq + 1 WHERE family_hash = ?').bind(fam),
+    env.DB.prepare('UPDATE photos SET drive_file_id = ?, seq = (SELECT seq FROM families WHERE family_hash = ?), server_updated_at = ? WHERE family_hash = ? AND id = ?')
+      .bind(out.fileId, fam, now, fam, photoId),
+    env.DB.prepare('SELECT seq FROM photos WHERE family_hash = ? AND id = ?').bind(fam, photoId),
+  ]);
+  return [200, { fileId: out.fileId, seq: res[2].results[0].seq, serverUpdatedAt: now }];
+}
+
+async function photoGetRoute(env, body, fam) {
+  if (!isId(body.photoId)) return [400, { error: 'bad_request' }];
+  const row = await env.DB.prepare('SELECT drive_file_id FROM photos WHERE family_hash = ? AND id = ?').bind(fam, body.photoId).first();
+  if (!row?.drive_file_id) return [404, { error: 'no_photo' }]; // 只能拿自己家庭的照片
+  try {
+    const out = await bridge(env, { action: 'get', fileId: row.drive_file_id });
+    if (typeof out.dataBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(out.dataBase64)) return [502, { error: 'photo_failed' }];
+    return [200, { mime: 'image/jpeg', image: out.dataBase64 }];
+  } catch {
+    return [502, { error: 'photo_failed' }];
+  }
+}
+
+const isName = (s) => typeof s === 'string' && s.trim().length > 0 && s.length <= 20;
+
+// 请求格式检查：家庭码、照片、候选鱼名清单
+export function checkInput(b) {
+  if (!b || typeof b !== 'object') return null;
+  if (b.mime !== 'image/jpeg') return null;
+  if (typeof b.image !== 'string' || !b.image || b.image.length > MAX_IMAGE_B64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b.image)) return null;
+  if (!Array.isArray(b.candidates) || b.candidates.length > 300) return null; // 可以是空的：船还没有鱼名（例如全删了），认出来的鱼都让她新增
+  const candidates = [];
+  for (const c of b.candidates) {
+    if (!c || !isName(c.name)) return null;
+    const aliases = Array.isArray(c.aliases) ? c.aliases : [];
+    if (aliases.length > 30 || !aliases.every(isName)) return null;
+    candidates.push({ name: c.name.trim(), aliases: aliases.map((a) => a.trim()) });
+  }
+  return { image: b.image, mime: b.mime, candidates };
+}
+
+export function buildPrompt(candidates) {
+  return [
+    '你在读马来西亚鱼行的手写送货单。单上每一行从左到右三栏：鱼名、数量（公斤）、单价（RM）。',
+    '读每一行的鱼名、数量、单价。不要自己算金额或加总，不要编造没有的行。',
+    'writtenAmount：这一行「银额 / Amount」那一栏如果已经有人写了金额，照写的数字填（例如写「291 | 00」就填 291）；空着就填 null。',
+    'writtenTotal：最下面「总计 / Total」格子如果已经写了，照写填；空着填 null。',
+    'amountCol：「银额 / Amount」那一栏在照片上的左右位置 [xmin, xmax]，用 0 到 1000 表示（照片最左边 0，最右边 1000）。qtyCol：「数量 / Quantity」那一栏的左右位置，同样写法。',
+    'totalBox：「总计 / Total」金额那一格在照片上的位置 [ymin, xmin, ymax, xmax]，用 0 到 1000 表示（左上角 0,0，右下角 1000,1000）。',
+    '单的上方如果有印好的单号（No. 后面的数字，常常是红色）就填 slipNo；有写日期（例如 17/11）就照写的填 date，写法是「日/月」。没有就填 null。',
+    '单的最上面（M/s 那一行或第一行）手写的船名或船号（例如「5000」）照写填 boat；没有就填 null。',
+    'row：这一行写在表格的第几行（左边 NO. 那一栏印的数字，中间空着的行也要算）；看不出来填 null。',
+    'style：表格的颜色，用 #RRGGBB 写：headerBg 表头的底色，headerText 表头字的颜色，line 格线的颜色。看不出来就填 null。',
+    '鱼名那一栏、鱼名前面用短横连着的几个数字（例如「61-30」「47-60-67-66」）是每一篮的重量，加起来就是这一行的数量。把这些数字按顺序放进 parts（例如 [61,30]），它们不是鱼名也不是数量。',
+    '只有这种篮子重量、没有鱼名也没有数量单价的那一行（例如上一行写不下，下一行接着写「59-53-52」），是上面那一行的，把数字接着加进上面那一行的 parts，不要自己输出一行。',
+    '只有数量栏里的短横才可能是小数点；鱼名栏里的短横是分开篮子。',
+    '鱼名只能从下面的候选清单里选。清单每一行是一条鱼，写法是「正式名＝这艘船的其他写法」。',
+    'matchedItemName：对上了就填那条鱼的正式名（等号左边那个）；对不上清单里任何一个就填 null。',
+    'rawText：不管有没有对上，都填图上这一行的鱼名原文，只要鱼名（含 A、B 这种等级记号），不要包括篮子重量和「(什)」。',
+    '鱼名前面括号里的「什」（例如「(什) 来哥」）是分类记号，不是鱼名的一部分，配对时不看它。',
+    '圈起来或加括号的等级字母（Ⓐ目力、(A)目力、A目力）都当成「A目力」；清单里有一模一样的「A目力」就配对它。',
+    'qty：鱼名后面紧接着的第一个数字，是数量，最多 1 位小数。',
+    'price：数量后面的第二个数字，是单价，最多 2 位小数。不要把数量和单价对调。',
+    '读数字要特别小心：小数点常常写得很小，也可能写成逗号或短横（0,9 = 0.9；11-1 = 11.1；14.2 不是 142，0.7 不是 7）。',
+    '手写的 2 常常写得像「)」或「J」，不是 5；1 和 7、4 和 9、5 和 6、0 和 6 也容易混。',
+    '被划掉（有线穿过）的数字和字一律不要用；改正的数字通常写在它旁边（多数在左边），以改正的为准。鱼名和数量之间的其他小字是备注，不要当成鱼名或数量。',
+    '横跨两栏的算式（例如「68 -34」）或写在格子外的数字不要当单价；看不懂就把 confidence 降低。',
+    '数量照写的读：写了小数点（或逗号、短横、斜线当小数点，例如 0,9、11-1、7/5）才有小数；没写小数点的就是整数公斤（191 就是 191，65 就是 65，32 就是 32，404 就是 404，300 就是 300），绝对不要自己加小数点、也不要少读一个 0。有 parts 的话，数量应该等于 parts 加起来。',
+    '划掉的算式（例如旁边被划掉的「-34」「+34」）表示不用算，直接忽略。',
+    '鱼名带有等级或大小记号（①②③④、A、B、大、中、小、次、头）而清单里没有一模一样写法时，matchedItemName 填 null，不要配到相近的鱼（例如「各里②」不是「圆利」，「双牙(大)」清单里没有就填 null）。括号里的只数（例如「(6只)」）不算记号，可以照常配对。',
+    '没有把握的数字，宁可把 confidence 降低，也不要猜成确定。看不清就填 null。',
+    'confidence：鱼名和两个数字都很确定填 high；有一点不确定填 medium；很不确定填 low。',
+    '按单上从上到下的顺序输出。',
+    '',
+    '候选清单：',
+    ...candidates.map((c) => [c.name, ...c.aliases].join('＝')),
+  ].join('\n');
+}
+
+const SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    slipNo: { type: 'STRING', nullable: true },
+    boat: { type: 'STRING', nullable: true },
+    writtenTotal: { type: 'NUMBER', nullable: true },
+    totalBox: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true },
+    amountCol: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true },
+    qtyCol: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true },
+    style: {
+      type: 'OBJECT', nullable: true,
+      properties: { headerBg: { type: 'STRING', nullable: true }, headerText: { type: 'STRING', nullable: true }, line: { type: 'STRING', nullable: true } },
+    },
+    date: { type: 'STRING', nullable: true },
+    lines: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          matchedItemName: { type: 'STRING', nullable: true },
+          rawText: { type: 'STRING' },
+          qty: { type: 'NUMBER', nullable: true },
+          price: { type: 'NUMBER', nullable: true },
+          confidence: { type: 'STRING', enum: CONF },
+          parts: { type: 'ARRAY', items: { type: 'NUMBER' }, nullable: true },
+          row: { type: 'INTEGER', nullable: true },
+          writtenAmount: { type: 'NUMBER', nullable: true },
+        },
+        required: ['matchedItemName', 'rawText', 'qty', 'price', 'confidence'],
+      },
+    },
+  },
+  required: ['lines'],
+};
+
+// GEMINI_MODEL 可以写几个，用逗号隔开：第一个太忙（503/429）或被停用（404）就自动换下一个，全部共用 18 秒
+async function callGemini(env, input) {
+  const models = String(env.GEMINI_MODEL || 'gemini-3.8-flash').split(',').map((s) => s.trim()).filter(Boolean);
+  const body = JSON.stringify({
+    systemInstruction: { parts: [{ text: buildPrompt(input.candidates) }] },
+    contents: [{ role: 'user', parts: [{ inlineData: { mimeType: input.mime, data: input.image } }, { text: '请读这张单。' }] }],
+    // 少想一点：2026-12 测，想很多要 17~20 秒（会超时），少想只要 3 秒，读出来一样
+    generationConfig: { temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA, thinkingConfig: { thinkingLevel: 'low' } },
+  });
+  const deadline = Date.now() + GEMINI_TIMEOUT;
+  const usedUp = new Set(); // 今天免费次数用完的模型
+  // 全部都太忙就再轮，最多 3 圈（太忙通常 2 秒内就回，不会拖太久）
+  for (let i = 0; i < models.length * 3; i++) {
+    const model = models[i % models.length];
+    if (usedUp.has(model)) continue;
+    const left = deadline - Date.now();
+    if (left < 1000) break;
+    // 每个模型最多等 8 秒：2026-12 第一个模型卡住不回，以前把 18 秒全耗在它身上，结果张张都失败
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(left, PER_MODEL_TIMEOUT));
+    let res;
+    try {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, // key 放 header，不放网址
+        body,
+        signal: ctrl.signal,
+      });
+    } catch {
+      continue; // 等太久或连不上：换下一个
+    } finally {
+      clearTimeout(timer);
+    }
+    if (res.status === 429 && /PerDay/.test(await res.text().catch(() => ''))) { usedUp.add(model); continue; }
+    if ([404, 429, 500, 503].includes(res.status)) continue;
+    if (!res.ok) throw new Error('gemini');
+    const data = await res.json();
+    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('');
+    return cleanOcr(JSON.parse(text), input.candidates);
+  }
+  throw Object.assign(new Error('gemini busy'), { quota: usedUp.size === models.length });
+}
+
+// 第一道校验：结构不对就整个失败；鱼名不在清单里改成 null；数字超范围改成 null
+// 照片上一个格子的位置 [ymin, xmin, ymax, xmax]（0～1000）；不合理就当没有
+const box = (b) => (Array.isArray(b) && b.length === 4 && b.every((v) => Number.isInteger(v) && v >= 0 && v <= 1000) && b[0] < b[2] && b[1] < b[3] ? b : null);
+// 照片上一栏的左右位置 [xmin, xmax]（0～1000）
+const span = (c) => (Array.isArray(c) && c.length === 2 && c.every((v) => Number.isInteger(v) && v >= 0 && v <= 1000) && c[0] < c[1] ? c : null);
+// 单上已经写的金额（可以很大，例如 1212.00）
+const money = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e6 ? Math.round(v * 100) / 100 : null);
+
+// 整张单：每一行 + 印好的单号 + 写的日期（日/月）
+export function cleanOcr(out, candidates) {
+  const str = (v, re) => (typeof v === 'string' && re.test(v.trim()) ? v.trim() : null);
+  const hex = (v) => str(v, /^#[0-9a-fA-F]{6}$/);
+  const st = out?.style && typeof out.style === 'object' ? { headerBg: hex(out.style.headerBg), headerText: hex(out.style.headerText), line: hex(out.style.line) } : null;
+  return {
+    lines: cleanLines(out, candidates), slipNo: str(out?.slipNo, /^\d{1,9}$/), date: str(out?.date, /^\d{1,2}\/\d{1,2}$/), boat: str(out?.boat, /^[^\n]{1,20}$/),
+    style: st && (st.headerBg || st.headerText || st.line) ? st : null,
+    writtenTotal: money(out?.writtenTotal), totalBox: box(out?.totalBox),
+    amountCol: span(out?.amountCol), qtyCol: span(out?.qtyCol),
+  };
+}
+
+export function cleanLines(out, candidates) {
+  if (!out || !Array.isArray(out.lines) || out.lines.length > MAX_LINES) throw new Error('bad');
+  const names = new Set(candidates.flatMap((c) => [c.name, ...c.aliases]));
+  return out.lines.map((l) => {
+    if (!l || typeof l !== 'object') throw new Error('bad');
+    const name = typeof l.matchedItemName === 'string' ? l.matchedItemName.trim() : null;
+    const num = (v, max) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= max ? v : null);
+    return {
+      matchedItemName: name && names.has(name) ? name : null,
+      rawText: typeof l.rawText === 'string' ? l.rawText.trim().slice(0, 20) : '',
+      qty: num(l.qty, 999),
+      price: num(l.price, 999.99),
+      confidence: CONF.includes(l.confidence) ? l.confidence : 'low',
+      // 篮子重量：都是合理的数字才留着（前端拿来跟数量核对）
+      parts: Array.isArray(l.parts) && l.parts.length && l.parts.length <= 20 && l.parts.every((x) => num(x, 999) !== null) ? l.parts : null,
+      row: Number.isInteger(l.row) && l.row >= 1 && l.row <= 50 ? l.row : null, // 单上第几行（画面照这个排，方便对着抄）
+      writtenAmount: money(l.writtenAmount), // 船家已经写的金额：跟算的不一样就标红
+    };
+  });
+}

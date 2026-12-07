@@ -1,0 +1,8 @@
+# 本机测试用的 Gemini key，绝不能上传
+.dev.vars
+.wrangler/
+.claude/
+
+# 真单据照片，不上传
+测试照片/
+上传用/

@@ -1,0 +1,416 @@
+<!doctype html>
+<!-- 【Claude（Anthropic）制作 · 算鱼账 第三阶段】同步测试：模拟两台手机，用本机的 Worker + D1 跑 -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="author" content="Claude (Anthropic)">
+  <title>算鱼账 同步测试（Claude 制作）</title>
+  <style>
+    body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 18px; margin: 16px; }
+    h2 { font-size: 22px; margin-top: 20px; border-bottom: 2px solid #000; }
+    #summary { font-size: 28px; font-weight: 800; padding: 12px; border: 4px solid #000; border-radius: 12px; }
+    #summary.ok { background: #e3f4e8; } #summary.bad { background: #fdecea; }
+    .fail { color: #c62828; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <h1>算鱼账 同步测试（Claude 制作）</h1>
+  <p>需要先在电脑上跑 Worker（网址用 ?worker= 指定，默认 http://localhost:8787）。用独立的测试资料库，不会碰到真资料。</p>
+  <div id="summary">测试中…</div>
+  <div id="out"></div>
+<script type="module">
+import * as db from './db.js';
+import * as sync from './sync.js';
+import * as boats from './boats.js';
+import * as receipts from './receipts.js';
+import * as prices from './prices.js';
+import * as calc from './calc.js';
+
+const W = new URLSearchParams(location.search).get('worker') || 'http://localhost:8787';
+sync.setWorkerUrl(W);
+const out = document.getElementById('out');
+let pass = 0, fail = 0;
+const line = (cls, text) => { const e = document.createElement('div'); e.className = cls; e.textContent = text; out.append(e); };
+const title = (t) => { const e = document.createElement('h2'); e.textContent = t; out.append(e); };
+function check(name, actual, expected) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  ok ? pass++ : fail++;
+  line(ok ? '' : 'fail', (ok ? '✅ ' : '❌ ') + name + (ok ? '' : `　得到 ${JSON.stringify(actual)}，应该是 ${JSON.stringify(expected)}`));
+}
+
+// 切换「哪一台手机」：每台手机一个独立的资料库
+const device = async (name) => { db.useDB('sync-test-' + name); await db.openDB(); };
+
+// 模拟 Google：用网址 #key= 带进来的测试私钥签 ID 凭证（Worker 用 TEST_GOOGLE_JWKS 里对应的公钥验）
+const keyJwk = JSON.parse(atob(new URLSearchParams(location.hash.slice(1)).get('key') || 'bnVsbA=='));
+const CLIENT = new URLSearchParams(location.search).get('client') || 'test-client.apps.googleusercontent.com';
+const privKey = keyJwk && await crypto.subtle.importKey('jwk', keyJwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const b64urlJson = (o) => b64url(new TextEncoder().encode(JSON.stringify(o)));
+async function googleToken(sub, email) {
+  const t = Math.floor(Date.now() / 1000);
+  const head = b64urlJson({ alg: 'RS256', kid: 'test-key', typ: 'JWT' });
+  const body = b64urlJson({ iss: 'https://accounts.google.com', aud: CLIENT, sub, email, email_verified: true, name: email, iat: t, exp: t + 3600 });
+  return `${head}.${body}.${b64url(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', privKey, new TextEncoder().encode(head + '.' + body)))}`;
+}
+const MOM = 'google-sub-mom-' + Date.now(); // 每次测试一个新的帐号，不会跟上次的混在一起
+async function save(boat, date, rows, editing) {
+  const d = editing ? receipts.draftFromReceipt(editing) : await receipts.newDraft(boat);
+  d.date = date;
+  d.lines = rows.map(([it, q, p]) => receipts.makeLine(it, calc.parseQty(q), calc.parseMoney(p)));
+  return receipts.commit(d);
+}
+const priceOn = async (boatId, itemId, date) => (await prices.getPriceAsOf(boatId, itemId, date))?.priceCents ?? null;
+
+try {
+  for (const n of ['A', 'B', 'C', 'D', 'E']) { db.useDB('sync-test-' + n); await db.deleteDB(); }
+
+  if (!privKey) throw new Error('缺少测试金钥（网址要带 #key=）');
+  title('手机 A：用 Google 登录，开单，同步');
+  await device('A');
+  const who = await sync.login(await googleToken(MOM, 'mom@example.com'));
+  check('登录成功，记下 email', [(await db.getSettings()).email, /^[A-Za-z0-9_-]{43}$/.test((await db.getSettings()).session)], ['mom@example.com', true]);
+  const boatA = await boats.seedDemo();
+  const [maozai, dalan] = await boats.listItems(boatA.id);
+  const r1 = await save(boatA, '2026-11-20', [[maozai, '2.4', '3.50'], [dalan, '14.2', '2.00']]);
+  const r2 = await save(boatA, '2026-11-21', [[maozai, '1', '3.80']]);
+  check('同步前有待上传', (await db.countPending()) > 0, true);
+  check('同步结果', await sync.syncNow(), 'ok');
+  check('同步后没有待上传', await db.countPending(), 0);
+
+  title('手机 B：用同一个 Google 帐号登录，拿回资料');
+  await device('B');
+  await sync.login(await googleToken(MOM, 'mom@example.com'));
+  await sync.restore();
+  check('单据拿回来了', (await receipts.listReceipts()).map((r) => r.totalCents).sort((a, b) => a - b), [380, 3680]);
+  check('渔船和 29 条鱼名', [(await boats.listBoats()).length, (await boats.listItems(boatA.id)).length], [1, 29]);
+  check('价格在 B 重算好了（毛仔 11/21 = 3.80）', await priceOn(boatA.id, maozai.id, '2026-11-21'), 380);
+  check('使用次数也重算了（毛仔排第一）', (await boats.listItems(boatA.id, { byUsage: true }))[0].name, '毛仔');
+  check('拿回来的资料不算待上传', await db.countPending(), 0);
+
+  title('B 改单 → A 收到');
+  await save(boatA, '2026-11-20', [[maozai, '3', '3.50']], await receipts.getReceipt(r1.id));
+  check('B 同步', await sync.syncNow(), 'ok');
+  await device('A');
+  check('A 同步', await sync.syncNow(), 'ok');
+  check('A 的单改成 RM 10.50', (await receipts.getReceipt(r1.id)).totalCents, 1050);
+  check('A 的大蓝成 11/20 价格跟着没了（B 删了那行）', await priceOn(boatA.id, dalan.id, '2026-11-20'), null);
+
+  title('A 删单 → B 收到（删除也同步）');
+  await receipts.deleteReceipt(r2.id);
+  check('A 同步', await sync.syncNow(), 'ok');
+  await device('B');
+  check('B 同步', await sync.syncNow(), 'ok');
+  check('B 的单也删了（软删除）', (await receipts.getReceipt(r2.id)).deleted, 1);
+  check('B 的毛仔 11/21 价格跟着没了', await priceOn(boatA.id, maozai.id, '2026-11-21'), 350);
+
+  title('冲突：两台手机同时改同一张单');
+  await save(boatA, '2026-11-20', [[maozai, '5', '3.50']], await receipts.getReceipt(r1.id)); // B 改成 17.50（还没同步）
+  await device('A');
+  await save(boatA, '2026-11-20', [[maozai, '4', '3.50']], await receipts.getReceipt(r1.id)); // A 改成 14.00
+  check('A 先同步（先到先赢）', await sync.syncNow(), 'ok');
+  await device('B');
+  check('B 后同步', await sync.syncNow(), 'ok');
+  check('B 改用 A 的版本 14.00', (await receipts.getReceipt(r1.id)).totalCents, 1400);
+  const cf = await db.listConflicts();
+  check('B 自己那份（17.50）存进冲突资料，没丢', cf.map((c) => [c.store, c.local.totalCents]), [['receipts', 1750]]);
+  check('B 没有卡住的待上传', await db.countPending(), 0);
+
+  title('离线排队');
+  sync.setWorkerUrl('http://127.0.0.1:9'); // 连不上
+  await boats.addBoat('离线船');
+  const failed = await sync.syncNow();
+  check('连不上 → 同步失败但不丢资料', [failed === 'ok', await db.countPending()], [false, 1]);
+  check('记下开始失败的时间（超过 1 小时才显示黄条）', typeof (await db.getMeta('syncFailSince')), 'number');
+  sync.setWorkerUrl(W);
+  check('有网后补推', await sync.syncNow(), 'ok');
+  check('补推完没有待上传', await db.countPending(), 0);
+  check('失败记录清掉', await db.getMeta('syncFailSince'), undefined);
+
+  title('照片 → Google Drive（假的 Apps Script）');
+  await device('A');
+  check('A 先拉', await sync.syncNow(), 'ok');
+  const bytes = new Uint8Array(4000).map((_, i) => (i * 31) % 256);
+  await db.tx(['photos', 'receipts'], 'readwrite', async (t) => {
+    await db.putRow(t, 'photos', db.newRow({ id: 'photo-sync-1', receiptId: r1.id, data: bytes.buffer.slice(0), mime: 'image/jpeg', width: 10, height: 10, bytes: bytes.length, takenAt: Date.now(), cloudFileId: null }));
+    const r = await db.get(t, 'receipts', r1.id);
+    r.photoId = 'photo-sync-1';
+    await db.putRow(t, 'receipts', r);
+  });
+  check('A 同步（资料 + 照片）', await sync.syncNow(), 'ok');
+  const pA = await db.dbGet('photos', 'photo-sync-1');
+  check('照片传上 Drive，记下文件编号', typeof pA.cloudFileId, 'string');
+  check('照片资料不算待上传', await db.countPending(), 0);
+  await device('B');
+  check('B 同步（拉资料 + 下载照片）', await sync.syncNow(), 'ok');
+  const pB = await db.dbGet('photos', 'photo-sync-1');
+  check('B 拿到照片，每个字节一样', !!pB?.data && new Uint8Array(pB.data).every((v, i) => v === bytes[i]) && pB.data.byteLength === bytes.length, true);
+  check('B 的单据挂着这张照片', (await receipts.getReceipt(r1.id)).photoId, 'photo-sync-1');
+  check('照片张数：本机 1 / 云端 1', await db.countPhotos(), { local: 1, cloud: 1 });
+  // 云端找不到图档的照片：跳过，不挡住后面的照片
+  await db.tx(['photos'], 'readwrite', (t) => db.putRaw(t, 'photos', { id: 'ghost-photo', receiptId: null, data: null, cloudFileId: 'nowhere', serverSeq: 999999, syncedAt: Date.now(), deleted: 0, updatedAt: 1, localRevision: 1 }));
+  let ghostErr = null;
+  try { await sync.downloadPhotos(5); } catch (e) { ghostErr = e; }
+  check('云端没有的照片 → 不报错，记下跳过', [ghostErr, (await db.dbGet('photos', 'ghost-photo')).cloudMissing], [null, 1]);
+  check('下次不会再去拿它', (await db.photosToDownload(Infinity)).includes('ghost-photo'), false);
+  await db.tx(['photos'], 'readwrite', (t) => db.delRaw(t, 'photos', 'ghost-photo'));
+  // 重传同一张不会多出一个文件
+  await device('A');
+  const again = await sync.post('/photo/put', { photoId: 'photo-sync-1', folder: '2026-11', name: 'x_photo-sync-1.jpg', image: 'QUJD' });
+  check('同一张照片再传 → 还是同一个文件', again.fileId, pA.cloudFileId);
+
+  title('别的 Google 帐号：各自一本账，看不到别人的');
+  await device('C');
+  await sync.login(await googleToken('google-sub-stranger-' + Date.now(), 'stranger@example.com'));
+  await sync.restore();
+  check('陌生人的帐号是空的', [(await receipts.listReceipts()).length, (await boats.listBoats()).length], [0, 0]);
+  let err = null;
+  try { await sync.post('/photo/get', { photoId: 'photo-sync-1' }); } catch (e) { err = e; }
+  check('拿不到别人的照片', err?.code, 'no_photo');
+
+  title('伪造的登录');
+  err = null;
+  try { await sync.login('abc.def.ghi'); } catch (e) { err = e; }
+  check('乱写的 Google 凭证 → 登录失败', [err?.code, err?.userMessage], ['google', 'Google 登录没有成功，请再试一次']);
+  await db.saveSettings({ session: 'Fake_Session_0000000000000000000000000000000' });
+  err = null;
+  try { await sync.post('/sync/pull', { since: 0 }); } catch (e) { err = e; }
+  check('编造的登录凭证 → 要重新登录，而且清掉', [err?.code, (await db.getSettings()).session], ['login', null]);
+
+  title('登出：这台手机的登录凭证马上失效');
+  await device('B');
+  const oldSession = (await db.getSettings()).session;
+  await sync.logout();
+  await db.saveSettings({ session: oldSession }); // 假装有人偷了旧凭证
+  err = null;
+  try { await sync.post('/sync/pull', { since: 0 }); } catch (e) { err = e; }
+  check('登出后旧凭证不能再用', err?.code, 'login');
+  await device('A');
+  check('别的手机（A）不受影响', await sync.syncNow(), 'ok');
+
+  title('手机号 / 用户名登录');
+  const PHONE = '01' + String(Date.now()).slice(-8);
+  const momAccount = (await db.getSettings()).account;
+  check('Google 登录的账有代号', /^[0-9a-f]{16}$/.test(momAccount), true);
+  check('还没设定手机号', (await sync.accountInfo()).loginName, null);
+  check('A 设定手机号（+60 写法自动换成 0 开头）', (await sync.setLogin('+60 ' + PHONE.slice(1), 'secret1')).loginName, PHONE);
+  check('设定页显示手机号', (await sync.accountInfo()).loginName, PHONE);
+  await device('D');
+  await db.deleteDB(); await db.openDB();
+  err = null;
+  try { await sync.authenticate('password', { name: PHONE, password: 'secret2' }); } catch (e) { err = e; }
+  check('密码错 → 登录失败，白话中文', [err?.code, err?.userMessage], ['password', '手机号、用户名或密码不对']);
+  const viaPhone = await sync.authenticate('password', { name: PHONE.slice(0, 3) + '-' + PHONE.slice(3), password: 'secret1' });
+  check('手机 D 用手机号登录 → 跟 Google 同一本账', [viaPhone.account, viaPhone.loginName], [momAccount, PHONE]);
+  await sync.useSession(viaPhone);
+  await sync.restore();
+  check('D 拿回妈妈的单', (await receipts.listReceipts()).map((r) => r.totalCents), [1400]);
+  check('D 改密码（同一个手机号）', (await sync.setLogin(PHONE, 'newpass9')).loginName, PHONE);
+  err = null;
+  try { await sync.authenticate('password', { name: PHONE, password: 'secret1' }); } catch (e) { err = e; }
+  check('旧密码不能用了', err?.code, 'password');
+  const again2 = await sync.authenticate('password', { name: PHONE, password: 'newpass9' });
+  check('新密码可以', again2.account, momAccount);
+  await sync.discardSession(again2);
+
+  const USER = 'Mama' + Date.now();
+  const reg = await sync.authenticate('register', { name: USER, password: 'abcdef' });
+  check('注册新用户名 → 新的一本账（不分大小写）', [reg.account !== momAccount, reg.loginName], [true, USER.toLowerCase()]);
+  err = null;
+  try { await sync.authenticate('register', { name: PHONE, password: 'abcdef' }); } catch (e) { err = e; }
+  check('别人已用的手机号不能再注册', err?.code, 'taken');
+  err = null;
+  try { await sync.authenticate('register', { name: 'ab', password: 'abcdef' }); } catch (e) { err = e; }
+  check('用户名太短 → 拒绝', err?.code, 'name');
+  err = null;
+  try { await sync.authenticate('register', { name: 'abcde' + Date.now(), password: '123' }); } catch (e) { err = e; }
+  check('密码太短 → 拒绝', err?.code, 'password');
+  check('用户名大写小写都能登录', (await sync.authenticate('password', { name: USER.toUpperCase(), password: 'abcdef' })).account, reg.account);
+
+  await device('C'); // 陌生人（前面被登出了，重新登录）
+  await sync.login(await googleToken('google-sub-stranger2-' + Date.now(), 'stranger@example.com'));
+  err = null;
+  try { await sync.setLogin(PHONE, 'hijack1'); } catch (e) { err = e; }
+  check('陌生人不能抢妈妈的手机号', err?.code, 'taken');
+  check('妈妈的密码没被改', (await sync.authenticate('password', { name: PHONE, password: 'newpass9' })).account, momAccount);
+
+  await device('A');
+  const NEWNAME = 'mom' + Date.now();
+  await sync.setLogin(NEWNAME, 'newpass9');
+  err = null;
+  try { await sync.authenticate('password', { name: PHONE, password: 'newpass9' }); } catch (e) { err = e; }
+  check('改成用户名后，旧手机号不能登录', err?.code, 'password');
+  check('新用户名可以登录同一本账', (await sync.authenticate('password', { name: NEWNAME, password: 'newpass9' })).account, momAccount);
+
+  const codes = [];
+  for (let i = 0; i < 11; i++) {
+    try { await sync.authenticate('password', { name: NEWNAME, password: 'guess' + i }); } catch (e) { codes.push(e.code); }
+  }
+  check('同一个用户名错 10 次 → 第 11 次封锁', codes.slice(-2), ['password', 'blocked']);
+  err = null;
+  try { await sync.authenticate('password', { name: NEWNAME, password: 'newpass9' }); } catch (e) { err = e; }
+  check('封锁中密码对了也不行', err?.code, 'blocked');
+
+  title('手机通知（假的推送服务 127.0.0.1:8790）');
+  await device('A');
+  const PUSH = 'http://127.0.0.1:8790/push/';
+  const ua = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const uaPub = new Uint8Array(await crypto.subtle.exportKey('raw', ua.publicKey));
+  const uaAuth = crypto.getRandomValues(new Uint8Array(16));
+  const subOf = (name) => ({ endpoint: PUSH + name, keys: { p256dh: b64url(uaPub), auth: b64url(uaAuth) } });
+  check('开通知（晚上提醒 + 出问题）', (await sync.post('/push/subscribe', { subscription: subOf('mom-phone'), prefs: { rest: 1, problems: 1 } })).ok, true);
+  err = null;
+  try { await sync.post('/push/subscribe', { subscription: { ...subOf('x'), endpoint: 'https://evil.example/push' }, prefs: { rest: 1 } }); } catch (e) { err = e; }
+  check('推送地址不是正规推送服务 → 拒绝', err?.code, 'bad_request');
+  check('发测试通知', (await sync.post('/push/test', { endpoint: PUSH + 'mom-phone' })).ok, true);
+  const log = await (await fetch('http://127.0.0.1:8790/pushlog')).json();
+  const last = log.filter((x) => x.path === '/push/mom-phone').pop();
+  check('推送服务收到：加密格式对、带 VAPID 签名', [last?.enc, /^vapid t=[\w-]+\.[\w-]+\.[\w-]+, k=[\w-]+$/.test(last?.auth || '')], ['aes128gcm', true]);
+  // 用手机的私钥解开
+  const raw = Uint8Array.from(atob(last.body), (c) => c.charCodeAt(0));
+  const hk = async (salt, ikm, info, len) => new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']), len * 8));
+  const te = (s) => new TextEncoder().encode(s);
+  const asPub = raw.slice(21, 86);
+  const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('raw', asPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []) }, ua.privateKey, 256));
+  const ikm = await hk(uaAuth, shared, new Uint8Array([...te('WebPush: info\0'), ...uaPub, ...asPub]), 32);
+  const cek = await hk(raw.slice(0, 16), ikm, te('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hk(raw.slice(0, 16), ikm, te('Content-Encoding: nonce\0'), 12);
+  const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['decrypt']), raw.slice(86)));
+  check('手机解开看到「算鱼账 测试通知」', JSON.parse(new TextDecoder().decode(plain.slice(0, -1))).title, '算鱼账 测试通知');
+
+  check('另一台只收晚上提醒（等一下定时会发，它回 410 = 已经不收）', (await sync.post('/push/subscribe', { subscription: subOf('gone-phone'), prefs: { rest: 1, problems: 0 } })).ok, true);
+  await sync.post('/push/subscribe', { subscription: subOf('tmp-phone'), prefs: { rest: 1, problems: 1 } });
+  await sync.post('/push/unsubscribe', { endpoint: PUSH + 'tmp-phone' });
+  err = null;
+  try { await sync.post('/push/test', { endpoint: PUSH + 'tmp-phone' }); } catch (e) { err = e; }
+  check('关掉通知后，云端就没有这台了', err?.code, 'no_sub');
+
+  // Google Drive 坏掉（假的 Apps Script 遇到 fail- 开头的照片就失败）→ 记下「照片」问题
+  await db.tx(['photos'], 'readwrite', (t) => db.putRow(t, 'photos', db.newRow({ id: 'fail-photo-1', receiptId: null, data: new Uint8Array([1, 2, 3]).buffer, mime: 'image/jpeg', width: 1, height: 1, bytes: 3, takenAt: Date.now(), cloudFileId: null })));
+  await sync.syncNow();
+  const codes2 = [];
+  for (let i = 0; i < 3; i++) {
+    try { await sync.post('/photo/put', { photoId: 'fail-photo-1', folder: '2026-12', name: 'x_fail-photo-1.jpg', image: 'QUJD' }); } catch (e) { codes2.push(e.code); }
+  }
+  check('照片存不进 Drive → 云端回 photo_failed（记下问题，定时检查会通知）', codes2, ['photo_failed', 'photo_failed', 'photo_failed']);
+  // 定时检查（runCron）在命令列用 wrangler 的 scheduled 测试
+
+  title('意见箱');
+  await device('B'); // 前面 B 登出过，重新登录同一个帐号（当作儿子的手机）
+  await sync.login(await googleToken(MOM, 'mom@example.com'));
+  await sync.post('/push/subscribe', { subscription: subOf('son-phone'), prefs: { feedback: 1 } });
+  await device('A');
+  await sync.post('/push/subscribe', { subscription: subOf('mom-phone'), prefs: { rest: 1, problems: 1, feedback: 1 } });
+  const pushCount = async (name) => (await (await fetch('http://127.0.0.1:8790/pushlog')).json()).filter((x) => x.path === '/push/' + name).length;
+  const sonBefore = await pushCount('son-phone'), momBefore = await pushCount('mom-phone');
+  const fbId = 'fb-' + crypto.randomUUID();
+  check('妈妈写意见 → 送出', await sync.sendFeedback({ id: fbId, text: '字可以再大一点', tags: ['字太小', '乱写的'], context: { version: '第 99 版', page: '开单页', device: 'test', writtenAt: Date.now() } }), 'sent');
+  check('儿子的手机收到通知，写的那台不会收到', [await pushCount('son-phone') - sonBefore, await pushCount('mom-phone') - momBefore], [1, 0]);
+  await sync.sendFeedback({ id: fbId, text: '字可以再大一点', tags: ['字太小'], context: {} });
+  check('同一条重送不会再通知', await pushCount('son-phone') - sonBefore, 1);
+  await device('B');
+  let fbs = (await sync.listFeedback()).items;
+  check('儿子的手机看得到，乱写的标签被拿掉', fbs.filter((f) => f.id === fbId).map((f) => [f.text, f.tags, f.context.page, f.done]), [['字可以再大一点', ['字太小'], '开单页', 0]]);
+  await sync.markFeedback(fbId, true);
+  await device('A');
+  check('标成处理好了，妈妈那边也看到', (await sync.listFeedback()).items.find((f) => f.id === fbId).done, 1);
+  sync.setWorkerUrl('http://127.0.0.1:9');
+  const offId = 'fb-' + crypto.randomUUID();
+  check('没网 → 先存在手机里', await sync.sendFeedback({ id: offId, text: '', tags: ['太慢'], context: {} }), 'queued');
+  sync.setWorkerUrl(W);
+  check('有网同步时自动送出', [await sync.syncNow(), (await sync.feedbackOutbox()).length], ['ok', 0]);
+  check('送出的那条在云端', (await sync.listFeedback()).items.some((f) => f.id === offId), true);
+  check('什么都没写 → 送不出、也不会卡在手机里', [await sync.sendFeedback({ id: 'fb-' + crypto.randomUUID(), text: '  ', tags: ['乱写'], context: {} }), (await sync.feedbackOutbox()).length], ['sent', 0]);
+  await device('C');
+  await sync.login(await googleToken('google-sub-stranger3-' + Date.now(), 'x@example.com'));
+  check('别的帐号看不到这本账的意见', (await sync.listFeedback()).items.length, 0);
+  err = null;
+  try { await sync.markFeedback(fbId, false); } catch (e) { err = e; }
+  check('别的帐号不能改这本账的意见', err?.code, 'not_found');
+
+  title('管理员（儿子自己一个帐号，看得到所有人的意见）');
+  await device('E');
+  await sync.login(await googleToken('google-sub-son-' + Date.now(), 'son@example.com'));
+  err = null;
+  try { await sync.listAllFeedback(); } catch (e) { err = e; }
+  check('还不是管理员 → 看不到所有人的意见', err?.code, 'not_admin');
+  err = null;
+  try { await sync.adminLogin('wrong-pass'); } catch (e) { err = e; }
+  check('口令错 → 不行，白话中文', [err?.code, err?.userMessage, (await db.getSettings()).admin ?? 0], ['password', '管理员口令不对', 0]);
+  await sync.adminLogin('test-admin-pass');
+  check('口令对 → 这台手机变成管理员', (await db.getSettings()).admin, 1);
+  await sync.post('/push/subscribe', { subscription: subOf('admin-phone'), prefs: { feedback: 1 } });
+  const adminBefore = await pushCount('admin-phone'), son2Before = await pushCount('son-phone');
+  await device('C'); // 陌生人
+  const strangerFb = 'fb-' + crypto.randomUUID();
+  await sync.sendFeedback({ id: strangerFb, text: '按钮太多', tags: [], context: { from: '陌生人' } });
+  check('别的帐号写意见 → 管理员收到，妈妈那本账的手机收不到', [await pushCount('admin-phone') - adminBefore, await pushCount('son-phone') - son2Before], [1, 0]);
+  const adminLog = (await (await fetch('http://127.0.0.1:8790/pushlog')).json()).filter((x) => x.path === '/push/admin-phone').pop();
+  const ar = Uint8Array.from(atob(adminLog.body), (c) => c.charCodeAt(0));
+  const aShared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: await crypto.subtle.importKey('raw', ar.slice(21, 86), { name: 'ECDH', namedCurve: 'P-256' }, false, []) }, ua.privateKey, 256));
+  const aIkm = await hk(uaAuth, aShared, new Uint8Array([...te('WebPush: info\0'), ...uaPub, ...ar.slice(21, 86)]), 32);
+  const aPlain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: await hk(ar.slice(0, 16), aIkm, te('Content-Encoding: nonce\0'), 12) },
+    await crypto.subtle.importKey('raw', await hk(ar.slice(0, 16), aIkm, te('Content-Encoding: aes128gcm\0'), 16), 'AES-GCM', false, ['decrypt']), ar.slice(86)));
+  check('通知写着是谁写的', JSON.parse(new TextDecoder().decode(aPlain.slice(0, -1))).title, '陌生人 写了意见');
+  await device('A');
+  const momFb = 'fb-' + crypto.randomUUID();
+  await sync.sendFeedback({ id: momFb, text: '很好用', tags: [], context: { from: '妈妈' } });
+  check('妈妈写 → 管理员和妈妈那本账的另一台都收到', [await pushCount('admin-phone') - adminBefore, await pushCount('son-phone') - son2Before], [2, 1]);
+  await device('E');
+  const all = (await sync.listAllFeedback()).items;
+  check('管理员看得到两个帐号的意见，标着是谁写的', [strangerFb, momFb].map((id) => all.find((f) => f.id === id)?.from), ['陌生人', '妈妈']);
+  await sync.markAnyFeedback(strangerFb, true);
+  await device('C');
+  check('管理员标处理好了，写的人那边也看到', (await sync.listFeedback()).items.find((f) => f.id === strangerFb).done, 1);
+  err = null;
+  try { await sync.markAnyFeedback(momFb, true); } catch (e) { err = e; }
+  check('不是管理员不能改别人的意见', err?.code, 'not_admin');
+
+  title('意见附照片、视频');
+  await device('A');
+  const vidBytes = new Uint8Array(2_500_000).map((_, i) => (i * 7 + 3) % 256); // 假的「视频」：切成 3 块
+  const vidId = 'file-' + crypto.randomUUID();
+  const withFileId = 'fb-' + crypto.randomUUID();
+  const outBefore = (await sync.feedbackOutbox()).length;
+  check('写意见附视频 → 送出', await sync.sendFeedback({ id: withFileId, text: '', tags: [], files: [{ id: vidId, mime: 'video/mp4', data: vidBytes.buffer }], context: { from: '妈妈' } }), 'sent');
+  check('送出后手机里不留待送出', (await sync.feedbackOutbox()).length, outBefore);
+  const withFile = (await sync.listFeedback()).items.find((f) => f.id === withFileId);
+  check('云端记着有 1 个视频、3 块', [withFile?.context.files?.length, withFile?.context.files?.[0].parts, withFile?.context.files?.[0].mime], [1, 3, 'video/mp4']);
+  const got = new Uint8Array(await (await sync.feedbackFile(withFile.context.files[0])).arrayBuffer());
+  check('拿回来的视频跟送出的一模一样', [got.length, got.every((b, i) => b === vidBytes[i])], [vidBytes.length, true]);
+  check('排在待送出里的，直接用手机里的（不用上网）', (await (await sync.feedbackFile({ id: 'x', mime: 'image/jpeg', data: new Uint8Array([1, 2, 3]).buffer })).arrayBuffer()).byteLength, 3);
+  const missId = 'fb-' + crypto.randomUUID();
+  err = null;
+  try { await sync.post('/feedback/send', { id: missId, text: 'x', tags: [], context: {}, files: [{ id: 'file-' + crypto.randomUUID(), mime: 'video/mp4', parts: 1, bytes: 100 }] }, 20000); } catch (e) { err = e; }
+  check('文件没传完就送意见 → 不收（files_missing）', err?.code, 'files_missing');
+  err = null;
+  try { await sync.post('/feedback/send', { id: missId, text: 'x', tags: [], context: {}, files: [{ id: 'file-' + crypto.randomUUID(), mime: 'application/pdf', parts: 1, bytes: 100 }] }, 20000); } catch (e) { err = e; }
+  check('不是照片、视频的格式 → 不收', err?.code, 'bad_request');
+  await device('C');
+  err = null;
+  try { await sync.feedbackFile(withFile.context.files[0]); } catch (e) { err = e; }
+  check('别的帐号拿不到这个视频', err?.code, 'not_found');
+  await device('E');
+  const adminGot = new Uint8Array(await (await sync.feedbackFile(withFile.context.files[0])).arrayBuffer());
+  check('管理员拿得到别的帐号的视频', adminGot.length, vidBytes.length);
+  check('管理员的列表里也看得到有附件', (await sync.listAllFeedback()).items.find((f) => f.id === withFileId)?.context.files?.length, 1);
+
+  await device('E');
+  await sync.adminLogout();
+  err = null;
+  try { await sync.listAllFeedback(); } catch (e) { err = e; }
+  check('退出管理员 → 又看不到了', [err?.code, (await db.getSettings()).admin], ['not_admin', 0]);
+} catch (e) {
+  console.error(e);
+  line('fail', '❌ 测试中途出错：' + (e.code || '') + ' ' + e.message);
+  fail++;
+}
+
+const sum = document.getElementById('summary');
+sum.textContent = fail ? `有 ${fail} 项失败 ❌（通过 ${pass} 项）` : `全部通过 ✅ 共 ${pass} 项`;
+sum.className = fail ? 'bad' : 'ok';
+window.__testResult = { pass, fail };
+</script>
+</body>
+</html>
