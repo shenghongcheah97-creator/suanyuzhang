@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 32; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 33; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -169,9 +169,9 @@ function applyTheme() {
   if (changed && location.hash === '#/home') route(); // 主页的问候语跟着换
 }
 
-// 手机定位：只要大概（四舍五入到约 10 公里），只存在这台手机
+// 手机定位：四舍五入到约 1 公里（雷达看雨要准到这样），只存在这台手机；云端给天气网站时只给约 10 公里
 const getPlace = () => new Promise((res, rej) => navigator.geolocation
-  ? navigator.geolocation.getCurrentPosition((p) => res({ lat: Math.round(p.coords.latitude * 10) / 10, lon: Math.round(p.coords.longitude * 10) / 10 }), rej, { enableHighAccuracy: false, maximumAge: 3600e3, timeout: 15000 })
+  ? navigator.geolocation.getCurrentPosition((p) => res({ lat: Math.round(p.coords.latitude * 100) / 100, lon: Math.round(p.coords.longitude * 100) / 100 }), rej, { enableHighAccuracy: false, maximumAge: 3600e3, timeout: 15000 })
   : rej(new Error('no geolocation')));
 // 在设定里按过「用手机定位」才用；已经允许过就顺便更新位置（不会再问），没有就用上次存的
 async function weatherPlace() {

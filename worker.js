@@ -673,7 +673,8 @@ const ROUTES = {
 export function weatherPlace(body, cf) {
   const ok = (a, b) => typeof a === 'number' && typeof b === 'number' && Number.isFinite(a) && Number.isFinite(b) && Math.abs(a) <= 90 && Math.abs(b) <= 180;
   const r = (v) => Math.round(v * 10) / 10;
-  if (ok(body?.lat, body?.lon)) return { lat: r(body.lat), lon: r(body.lon), src: 'gps' };
+  // 手机定位留到约 1 公里给雷达用（雷达只拿到整张格子图，不知道准确位置）；给天气网站时再四舍五入
+  if (ok(body?.lat, body?.lon)) return { lat: Math.round(body.lat * 100) / 100, lon: Math.round(body.lon * 100) / 100, src: 'gps' };
   const lat = Number(cf?.latitude), lon = Number(cf?.longitude);
   if (cf?.latitude != null && ok(lat, lon)) return { lat: r(lat), lon: r(lon), src: 'ip' };
   return { lat: 2.2, lon: 102.2, src: 'default' };
@@ -699,7 +700,8 @@ export function cleanWeather(d) {
 
 async function weatherRoute(env, body, fam, now, request) {
   const p = weatherPlace(body, request?.cf);
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${p.lat}&longitude=${p.lon}&current=weather_code,temperature_2m,precipitation,cloud_cover&minutely_15=weather_code,precipitation&past_minutely_15=4&forecast_minutely_15=1&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
+  const r1 = (v) => Math.round(v * 10) / 10; // 天气网站只给约 10 公里的位置
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${r1(p.lat)}&longitude=${r1(p.lon)}&current=weather_code,temperature_2m,precipitation,cloud_cover&minutely_15=weather_code,precipitation&past_minutely_15=4&forecast_minutely_15=1&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
   const model = (async () => {
     try {
       const res = await fetch(url, { cf: { cacheTtl: 900, cacheEverything: true } });
