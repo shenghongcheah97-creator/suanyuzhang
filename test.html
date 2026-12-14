@@ -591,6 +591,11 @@ check('回波强度换雨量，35 dBZ 是暴雨', [10, 20, 25, 30, 35, 50].map((
 check('有雷达就照雷达：模型说毛毛雨但雷达暴雨、模型说打雷但雷达只有小雨、雷达没雨、很强回波、没有雷达',
   [worker.withRadar({ code: 55, rain: 1.2 }, { dbz: 35, rain: 8.3 }), worker.withRadar({ code: 95, rain: 3 }, { dbz: 20, rain: 0.5 }), worker.withRadar({ code: 55, rain: 1.2 }, { dbz: 0, rain: 0 }), worker.withRadar({ code: 3, rain: 0 }, { dbz: 52, rain: 30 }), worker.withRadar({ code: 2, rain: 0 }, null)].map((w) => sky.weatherKind(w.code, w.rain)),
   ['heavy', 'drizzle', 'cloudy', 'storm', 'few']);
+check('高空薄云不当阴天，雷达没雨时按低中云量判晴阴', [
+  worker.cleanWeather({ current: { weather_code: 3, temperature_2m: 29, precipitation: 0, cloud_cover: 100, cloud_cover_low: 2, cloud_cover_mid: 5, cloud_cover_high: 98, interval: 900 } }),
+  worker.withRadar(worker.cleanWeather({ current: { weather_code: 51, temperature_2m: 28, precipitation: 0.2, cloud_cover: 80, cloud_cover_low: 7, cloud_cover_mid: 32, cloud_cover_high: 67, interval: 900 } }), { dbz: 0, rain: 0 }),
+  worker.withRadar(worker.cleanWeather({ current: { weather_code: 95, temperature_2m: 27, precipitation: 0.5, cloud_cover: 95, cloud_cover_low: 10, cloud_cover_mid: 65, cloud_cover_high: 95, interval: 900 } }), { dbz: 0, rain: 0 }),
+].map((w) => sky.weatherKind(w.code, w.rain)), ['clear', 'few', 'cloudy']);
 check('晚上 9 点到半夜 4:59 提醒休息', [calc.isRestTime(at(20, 59)), calc.isRestTime(at(21)), calc.isRestTime(at(2)), calc.isRestTime(at(5))], [false, true, true, false]);
 check('过了半夜还算前一晚（同一晚只提醒一次）', [calc.nightOf(at(22)), calc.nightOf(at(1, 30, 4))], ['2026-12-03', '2026-12-03']);
 check('跨月的半夜也对', calc.nightOf(new Date(2027, 0, 1, 2)), '2026-12-31');

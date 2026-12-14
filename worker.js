@@ -680,6 +680,8 @@ export function weatherPlace(body, cf) {
   return { lat: 2.2, lon: 102.2, src: 'default' };
 }
 
+const skyCode = (cloud) => (cloud == null ? 3 : cloud < 30 ? 1 : cloud < 70 ? 2 : 3);
+
 export function cleanWeather(d) {
   const c = d?.current;
   const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -695,13 +697,17 @@ export function cleanWeather(d) {
   if (code < 95 && past.some((p) => Number.isInteger(p.code) && p.code >= 95)) code = 95;
   for (const p of past.slice(-2)) if (p.rain != null && (rain == null || p.rain > rain)) rain = p.rain;
   if (rain != null) rain = Math.round(rain * 10) / 10;
-  return { code, temp: num(c.temperature_2m), rain, cloud: num(c.cloud_cover), sunrise: hm(d?.daily?.sunrise?.[0]), sunset: hm(d?.daily?.sunset?.[0]) };
+  // 高空薄云在热带几乎不挡太阳，不能全算阴天：有分层云量时以低、中云为主（高云只算 15%）
+  const low = num(c.cloud_cover_low), mid = num(c.cloud_cover_mid), high = num(c.cloud_cover_high);
+  const cloud = low != null && mid != null ? Math.min(100, Math.round(Math.max(low, mid) + (high ?? 0) * 0.15)) : num(c.cloud_cover);
+  if (low != null && mid != null && (code === 3 || (code >= 51 && code < 95 && rain != null && rain < 0.5))) code = skyCode(cloud);
+  return { code, temp: num(c.temperature_2m), rain, cloud, sunrise: hm(d?.daily?.sunrise?.[0]), sunset: hm(d?.daily?.sunset?.[0]) };
 }
 
 async function weatherRoute(env, body, fam, now, request) {
   const p = weatherPlace(body, request?.cf);
   const r1 = (v) => Math.round(v * 10) / 10; // 天气网站只给约 10 公里的位置
-  const url = `https://api.open-meteo.com/v1/forecast?latitude=${r1(p.lat)}&longitude=${r1(p.lon)}&current=weather_code,temperature_2m,precipitation,cloud_cover&minutely_15=weather_code,precipitation&past_minutely_15=4&forecast_minutely_15=1&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${r1(p.lat)}&longitude=${r1(p.lon)}&current=weather_code,temperature_2m,precipitation,cloud_cover,cloud_cover_low,cloud_cover_mid,cloud_cover_high&minutely_15=weather_code,precipitation&past_minutely_15=4&forecast_minutely_15=1&daily=sunrise,sunset&timezone=auto&forecast_days=1`;
   const model = (async () => {
     try {
       const res = await fetch(url, { cf: { cacheTtl: 900, cacheEverything: true } });
@@ -798,12 +804,13 @@ async function radarAt(lat, lon, now) {
   } catch { return null; }
 }
 
-// 有雷达：雨量照雷达；很强的回波当打雷；模型说打雷但附近没有大雨，就不画打雷
+// 有雷达：雨量照雷达；很强的回波当打雷；雷达确认没下雨时按低中云量定晴阴（不硬塞阴天）
 export function withRadar(w, r) {
   if (!w || !r) return w;
   let code = w.code;
   if (r.dbz >= 50) code = 95;
-  else if (code >= 95 && r.dbz < 35) code = 3;
+  else if (code >= 95 && r.dbz < 35) code = skyCode(w.cloud);
+  else if (code >= 51 && r.rain < 0.5) code = skyCode(w.cloud);
   return { ...w, code, rain: r.rain };
 }
 
