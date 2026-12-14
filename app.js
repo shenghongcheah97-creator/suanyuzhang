@@ -644,6 +644,7 @@ async function runOcr(b, file) {
     }
     if (meta.style && b.slipStyle?.auto !== 0) await boats.setSlipStyle(b.id, { ...meta.style, auto: 1 }).catch(() => {});
     await receipts.saveDraft(draft);
+    await autoDateByNo(draft).catch(() => false);
     close();
     go('#/confirm');
   } catch (e) {
@@ -703,6 +704,7 @@ async function reviewQueued(q) {
   }
   if (meta.style && b.slipStyle?.auto !== 0) await boats.setSlipStyle(b.id, { ...meta.style, auto: 1 }).catch(() => {});
   await receipts.saveDraft(d);
+  await autoDateByNo(d).catch(() => false);
   go(draftPage(d));
 }
 
@@ -960,6 +962,30 @@ async function pageEdit(show) {
 }
 
 // 单上读不到日期：一定要她选。今天、昨天、前天一按就好；照片自己记了拍摄日期的，也给一个按钮当参考
+// 单上读不到日期：先自己用单号排（看前后单号的日期）；排得出就直接填上，标出来请她对一下
+async function autoDateByNo(d) {
+  if (!d?.dateUnset || !d.boatId) return false;
+  let extra = [];
+  try {
+    const boat = await boats.getBoat(d.boatId);
+    for (const q of await ocr.getQueue()) {
+      if (!q.raw || q.photoId === d.photoId) continue;
+      const m = ocr.slipMeta(q.raw);
+      if (m.no && m.date && m.boat && boat && boats.boatMatchesText(boat, m.boat)) extra.push({ no: m.no, date: m.date });
+    }
+  } catch { extra = []; }
+  const { prev, next } = await receipts.neighborDates(d.boatId, d.no, d.editingId, extra);
+  const g = receipts.guessDateByNo(d.no, prev, next, addDays);
+  if (!g) return false;
+  d.date = g;
+  d.dateUnset = false;
+  d.dateFromPhoto = false;
+  d.dateByNo = { prev, next, forNo: String(d.no) };
+  await checkDatePrices(d);
+  await receipts.saveDraft(d);
+  return true;
+}
+
 function datePickBox(d, onPicked) {
   const picker = h('input', { type: 'date', class: 'hidden-date', tabindex: '-1', 'aria-hidden': 'true' });
   const pick = async (v) => {
@@ -967,6 +993,7 @@ function datePickBox(d, onPicked) {
     d.date = v;
     d.dateUnset = false;
     d.dateFromPhoto = false;
+    d.dateByNo = null;
     await checkDatePrices(d);
     await onPicked();
   };
@@ -1378,6 +1405,7 @@ async function slipView(rec, { draft = null, copyId = null, onChange = () => {},
       draft.date = picker.value;
       draft.dateUnset = false;
       draft.dateFromPhoto = false;
+      draft.dateByNo = null;
       await checkDatePrices(draft);
       onChange();
     }
@@ -1485,6 +1513,7 @@ const draftPage = (d) => (d.source === 'photo' || d.editingId ? '#/confirm' : '#
 async function pageConfirm(show) {
   const d = await receipts.loadDraft();
   if (!d) return go('#/home');
+  await autoDateByNo(d).catch(() => false); // 单号可能刚改过：再用单号排一次日期
   const probs = h('div', { class: 'stack' });
   const paintProbs = () => {
     const p = slipProblems(d);
@@ -1514,9 +1543,15 @@ async function pageConfirm(show) {
   const dateBox = h('div', { class: 'stack' });
   const paintDate = () => dateBox.replaceChildren(...[
     d.dateUnset ? datePickBox(d, async () => { await receipts.saveDraft(d); await paint(); }) : null,
+    !d.dateUnset && d.dateByNo ? h('div', { class: 'hint' }, `单上没有日期，按单号排成 ${formatDateCN(d.date)}`
+      + `（前一张 ${d.dateByNo.prev.no} 是 ${formatDateCN(d.dateByNo.prev.date)}，后一张 ${d.dateByNo.next.no} 是 ${formatDateCN(d.dateByNo.next.date)}）。不对的话点上面的日期改。`) : null,
     oldDate() ? h('div', { class: 'hint' }, `单上读到的日期是 ${formatDateCN(d.date)}，已经是一个多月前，请对一下。`) : null,
   ].filter(Boolean));
-  const box = slipPanel(d, { draft: d, copyId: d.draftId, onChange: async () => { await receipts.saveDraft(d); paintProbs(); paintDate(); await paintNoHint(); } }, 'confirm', 'table');
+  const box = slipPanel(d, { draft: d, copyId: d.draftId, onChange: async () => {
+    // 日期是按单号排的、单号又改了：按新单号重排
+    if (d.dateByNo && d.dateByNo.forNo !== String(d.no)) { d.dateUnset = true; d.dateByNo = null; await autoDateByNo(d).catch(() => false); }
+    await receipts.saveDraft(d); paintProbs(); paintDate(); await paintNoHint();
+  } }, 'confirm', 'table');
   const paint = async () => { await box.repaint(); paintProbs(); paintDate(); await paintNoHint(); };
   let saving = false;
   const saveBtn = btn('确认保存', async () => {

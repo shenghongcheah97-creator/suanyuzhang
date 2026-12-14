@@ -100,12 +100,14 @@ export async function missingNosBefore(boatId, no, exceptId = null) {
 }
 
 // 同一艘船：这个单号前后最近、日期已定的单（相差 20 号以内），用来推这张单大概是哪天的
-export async function neighborDates(boatId, no, exceptId = null) {
+export async function neighborDates(boatId, no, exceptId = null, extra = []) {
   if (!boatId || !/^\d{1,9}$/.test(String(no ?? ''))) return { prev: null, next: null };
   const n = Number(no);
   const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
     .filter((r) => !r.deleted && r.id !== exceptId && r.date && /^\d{1,9}$/.test(String(r.no ?? '')))
     .map((r) => ({ no: String(r.no), n: Number(r.no), date: r.date }))
+    // 还在排队、单上读得到日期的同一艘船的单也算（一次拍很多张旧单时，前后的单还没存）
+    .concat(extra.filter((x) => x?.date && /^\d{1,9}$/.test(String(x.no ?? ''))).map((x) => ({ no: String(x.no), n: Number(x.no), date: x.date })))
     .filter((r) => r.n !== n && Math.abs(r.n - n) <= 20);
   const before = rs.filter((r) => r.n < n).sort((a, b) => b.n - a.n)[0] || null;
   const after = rs.filter((r) => r.n > n).sort((a, b) => a.n - b.n)[0] || null;
@@ -114,12 +116,23 @@ export async function neighborDates(boatId, no, exceptId = null) {
   return { prev: before && { no: before.no, date: before.date }, next: after && { no: after.no, date: after.date } };
 }
 
-// 按前后单号推出来的可能日期（最多 5 天）；推不出就空
+// 单上没日期：用单号排。前后两张同一天 → 就是那天；差几天（7 天内）→ 按单号在中间的位置推；
+// 只有一边、或差太多天 → 推不出（null），还是要她自己选
+export function guessDateByNo(no, prev, next, addDaysFn) {
+  if (!prev || !next || !/^\d{1,9}$/.test(String(no ?? ''))) return null;
+  if (prev.date === next.date) return prev.date;
+  const days = datesBetween(prev, next, addDaysFn);
+  if (!days.length) return null;
+  const pos = (Number(no) - Number(prev.no)) / (Number(next.no) - Number(prev.no));
+  return days[Math.round(pos * (days.length - 1))];
+}
+
+// 按前后单号推出来的可能日期（最多 7 天）；推不出就空
 export function datesBetween(prev, next, addDaysFn) {
   if (!prev || !next) return [];
   const out = [];
-  for (let d = prev.date; d <= next.date && out.length < 6; d = addDaysFn(d, 1)) out.push(d);
-  return out.length <= 5 ? out : [];
+  for (let d = prev.date; d <= next.date && out.length < 8; d = addDaysFn(d, 1)) out.push(d);
+  return out.length <= 7 ? out : [];
 }
 
 // 同一艘船、同一个单号的另一张（没删的）单；没有就 null
