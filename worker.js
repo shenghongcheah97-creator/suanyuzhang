@@ -54,6 +54,7 @@ const PER_MODEL_TIMEOUT = 8000;   // 一个模型最多等几秒，卡住就换�
 const RATE_PER_MIN = 60;
 const FAIL_LIMIT = 5;
 const BLOCK_MS = 15 * 60 * 1000;
+const SESSION_IDLE_MS = 180 * 86400000; // 登录凭证多久没用就作废
 const OCR_PER_DAY = 200;
 const PAGE = 200;                 // 每次拉回最多几笔
 const MAX_CHANGES = 30;           // 每次上传最多几笔（免费层每个请求最多 50 个 D1 查询）
@@ -134,7 +135,17 @@ export default {
       }
 
       // 登录凭证 → 这是哪一本账
-      const fam = await db.prepare('SELECT family_hash FROM sessions WHERE token_hash = ?').bind(await sha256('session:' + body.session)).first('family_hash');
+      // 登录凭证 180 天没用就作废（旧手机、丢了的手机不会一直能看能改）；有在用就每天往后延
+      // sessions.created_at 现在当作「最后用的时间」
+      const tokenHash = await sha256('session:' + body.session);
+      const sess = await db.prepare('SELECT family_hash, created_at FROM sessions WHERE token_hash = ?').bind(tokenHash).first();
+      let fam = sess?.family_hash || null;
+      if (sess && now - sess.created_at > SESSION_IDLE_MS) {
+        await db.prepare('DELETE FROM sessions WHERE token_hash = ?').bind(tokenHash).run();
+        fam = null;
+      } else if (sess && now - sess.created_at > 86400000) {
+        await db.prepare('UPDATE sessions SET created_at = ? WHERE token_hash = ?').bind(now, tokenHash).run();
+      }
       if (!fam) {
         await addFail();
         return json({ error: 'login', message: '请重新登录' }, 401);
@@ -315,6 +326,18 @@ async function setLoginRoute(env, body, fam, now) {
 async function infoRoute(env, body, fam) {
   const name = await env.DB.prepare('SELECT name FROM logins WHERE family_hash = ?').bind(fam).first('name');
   return [200, { loginName: name || null, account: fam.slice(0, 16) }];
+}
+
+// 登出同一本账的其他所有手机（这部留着）
+async function logoutOthersRoute(env, body, fam) {
+  const me = await sha256('session:' + body.session);
+  const others = `SELECT token_hash FROM sessions WHERE family_hash = ?1 AND token_hash <> ?2`;
+  const res = await env.DB.batch([
+    env.DB.prepare(`DELETE FROM push_subs WHERE session_hash IN (${others})`).bind(fam, me),
+    env.DB.prepare(`DELETE FROM admins WHERE session_hash IN (${others})`).bind(fam, me),
+    env.DB.prepare('DELETE FROM sessions WHERE family_hash = ?1 AND token_hash <> ?2').bind(fam, me),
+  ]);
+  return [200, { ok: true, count: res[2].meta.changes }];
 }
 
 async function logoutRoute(env, body) {
@@ -635,6 +658,7 @@ export async function runCron(env, now) {
     env.DB.prepare('DELETE FROM feedback_files WHERE created_at < ? AND feedback_id NOT IN (SELECT id FROM feedback)').bind(now - 86400000),
     env.DB.prepare("DELETE FROM rate_limit WHERE (kind = 'req' AND window_start < ?) OR (kind = 'fail' AND window_start < ?)").bind(Math.floor(now / 60000) - 5, now - BLOCK_MS),
     env.DB.prepare('DELETE FROM ocr_usage WHERE day < ?').bind(oldDay),
+    env.DB.prepare('DELETE FROM sessions WHERE created_at < ?').bind(now - SESSION_IDLE_MS), // 太久没用的登录
   ]);
   return { sent, jobs: jobs.length };
 }
@@ -647,6 +671,7 @@ const ROUTES = {
   '/auth/set-login': setLoginRoute,
   '/auth/info': infoRoute,
   '/auth/logout': logoutRoute,
+  '/auth/logout-others': logoutOthersRoute,
   '/push/subscribe': pushSubscribeRoute,
   '/push/unsubscribe': pushUnsubscribeRoute,
   '/push/test': pushTestRoute,
@@ -985,7 +1010,7 @@ export function buildPrompt(candidates) {
     'writtenTotal：最下面「总计 / Total」格子如果已经写了，照写填；空着填 null。',
     'amountCol：「银额 / Amount」那一栏在照片上的左右位置 [xmin, xmax]，用 0 到 1000 表示（照片最左边 0，最右边 1000）。qtyCol：「数量 / Quantity」那一栏的左右位置，同样写法。',
     'totalBox：「总计 / Total」金额那一格在照片上的位置 [ymin, xmin, ymax, xmax]，用 0 到 1000 表示（左上角 0,0，右下角 1000,1000）。',
-    '单的上方如果有印好的单号（No. 后面的数字，常常是红色）就填 slipNo；有写日期（例如 17/11）就照写的填 date，写法是「日/月」。没有就填 null。',
+    '单的上方如果有印好的单号（No. 后面的数字，常常是红色）就填 slipNo；有写日期（例如 17/11、17-11、17/11/26）就填 date，一律写成「日/月」（例如 17/11）。没有就填 null，不要猜。',
     '单的最上面（M/s 那一行或第一行）手写的船名或船号（例如「5000」）照写填 boat；没有就填 null。',
     'row：这一行写在表格的第几行（左边 NO. 那一栏印的数字，中间空着的行也要算）；看不出来填 null。',
     'style：表格的颜色，用 #RRGGBB 写：headerBg 表头的底色，headerText 表头字的颜色，line 格线的颜色。看不出来就填 null。',
@@ -1101,13 +1126,21 @@ const span = (c) => (Array.isArray(c) && c.length === 2 && c.every((v) => Number
 // 单上已经写的金额（可以很大，例如 1212.00）
 const money = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e6 ? Math.round(v * 100) / 100 : null);
 
+// 单上写的日期，各种写法（17/11、17-11、17.11、17/11/26、17/11/2026）都整理成「日/月」；看不懂就 null
+export function slipDate(v) {
+  const m = typeof v === 'string' ? /^\s*(\d{1,2})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(?:\d{2}|\d{4}))?\s*$/.exec(v) : null;
+  if (!m) return null;
+  const [d, mo] = [Number(m[1]), Number(m[2])];
+  return d >= 1 && d <= 31 && mo >= 1 && mo <= 12 ? `${d}/${mo}` : null;
+}
+
 // 整张单：每一行 + 印好的单号 + 写的日期（日/月）
 export function cleanOcr(out, candidates) {
   const str = (v, re) => (typeof v === 'string' && re.test(v.trim()) ? v.trim() : null);
   const hex = (v) => str(v, /^#[0-9a-fA-F]{6}$/);
   const st = out?.style && typeof out.style === 'object' ? { headerBg: hex(out.style.headerBg), headerText: hex(out.style.headerText), line: hex(out.style.line) } : null;
   return {
-    lines: cleanLines(out, candidates), slipNo: str(out?.slipNo, /^\d{1,9}$/), date: str(out?.date, /^\d{1,2}\/\d{1,2}$/), boat: str(out?.boat, /^[^\n]{1,20}$/),
+    lines: cleanLines(out, candidates), slipNo: str(out?.slipNo, /^\d{1,9}$/), date: slipDate(out?.date), boat: str(out?.boat, /^[^\n]{1,20}$/),
     style: st && (st.headerBg || st.headerText || st.line) ? st : null,
     writtenTotal: money(out?.writtenTotal), totalBox: box(out?.totalBox),
     amountCol: span(out?.amountCol), qtyCol: span(out?.qtyCol),

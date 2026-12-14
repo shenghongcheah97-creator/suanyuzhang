@@ -173,9 +173,18 @@ await receipts.deleteReceipt(r13.id);
 check('删掉 13 号后 → 下一张 14（不回退）', await boats.nextReceiptNo(boatB.id), 14);
 const it1 = (await boats.listItems(boatB.id))[0];
 await save(boatB, '2026-11-22', [[it1, '1', '1.00']], '20');
-await save(boatB, '2026-11-23', [[it1, '1', '1.00']], '20');
-const dupSet = receipts.findDuplicateNos(await receipts.listReceipts());
-check('同船同单号 → 两张都标「单号重复」', [...dupSet].length, 2);
+let dupErr = null;
+try { await save(boatB, '2026-11-23', [[it1, '1', '1.00']], '20'); } catch (e) { dupErr = e; }
+check('同船同单号 → 直接挡下，不能存第二张', [dupErr instanceof receipts.DuplicateNoError, dupErr?.existing?.no], [true, '20']);
+const boatD = await boats.addBoat('测试船D');
+check('别的船同单号可以存', !!(await save(boatD, '2026-11-23', [[await mk('号2', boatD), '1', '1.00']], '20')), true);
+const dupSet = receipts.findDuplicateNos([{ id: 'a', boatId: 'x', no: '7' }, { id: 'b', boatId: 'x', no: '7' }, { id: 'c', boatId: 'y', no: '7' }]);
+check('旧资料里已经重复的 → 两张都标「单号重复」', [...dupSet], ['a', 'b']);
+check('跳号：20 后面开 23 → 提醒 21、22', await receipts.missingNosBefore(boatB.id, '23'), ['21', '22']);
+const rEd = receipts.draftFromReceipt((await receipts.listReceipts()).find((r) => r.boatId === boatB.id && r.no === '20'));
+rEd.lines[0].qtyMilli = 2000; rEd.by = '测试手机';
+const rEd2 = await receipts.commit(rEd);
+check('修改记录：留下改之前的样子和是哪部手机', [rEd2.history.length, rEd2.history[0].totalCents, rEd2.savedBy], [1, 100, '测试手机']);
 
 title('使用次数排序');
 const u1 = await mk('常用', boatC), u2 = await mk('少用', boatC);
@@ -344,6 +353,8 @@ const pd = await ocr.toDraft(ocrBoat, 'photo-x', ocr.validateOcr({ lines: [
   { matchedItemName: '大蓝成', rawText: '大蓝成', qty: 1, confidence: 'medium' },
   { matchedItemName: null, rawText: '蓝成', qty: 1.5, confidence: 'low' },
 ] }, oItems));
+check('单上读不到日期 → 要她自己选，不自动当今天', [pd.dateUnset, receipts.validateDraft(pd)[0]], [true, '单上读不到日期，请先选这张单是哪一天的']);
+pd.dateUnset = false; // 她选了今天
 check('单价按今天的价格带出（毛仔 4.00），没价格的留空', pd.lines.map((l) => l.priceCents), [400, null, null]);
 check('金额：有齐的才算', pd.lines.map((l) => l.amountCents), [800, 0, 0]);
 check('来源是拍照，挂上照片', [pd.source, pd.photoId], ['photo', 'photo-x']);
@@ -351,9 +362,10 @@ check('颜色：白 / 红（没价）/ 红（没认出）', pd.lines.map(receipt
 check('有红行不能保存', receipts.validateDraft(pd).length > 0, true);
 // 她处理：第 2 行填价；第 3 行选成「大蓝成」并填价、核对
 Object.assign(pd.lines[1], { priceCents: 300, amountCents: 300 });
-check('填好价钱就不红（把握 medium 也不再标颜色）', receipts.lineState(pd.lines[1]), '');
+check('填好价钱就不红，但把握 medium（字有点不清楚）标淡黄', receipts.lineState(pd.lines[1]), 'yellow');
+check('点开核对过就不黄', receipts.lineState({ ...pd.lines[1], checked: true }), '');
 Object.assign(pd.lines[2], { itemId: oA.id, itemName: oA.name, priceCents: 300, amountCents: 450 });
-check('低把握的行不用一行行点开，可以直接保存', receipts.validateDraft(pd), []);
+check('淡黄只提醒，不挡保存', receipts.validateDraft(pd), []);
 check('都处理好 → 可以保存', receipts.validateDraft(pd), []);
 await receipts.commit(pd);
 title('照片上的单价（只在没有价钱时用）');
@@ -365,10 +377,11 @@ const pv = ocr.validateOcr({ lines: [
 ] }, await boats.listItems(ocrBoat.id));
 check('单价解析：9.9 → 990，2.5 → 250，3 位小数 → 空', pv.map((l) => l.priceCents), [990, 250, null]);
 const pd2 = await ocr.toDraft(ocrBoat, null, pv);
+pd2.dateUnset = false; // 她选了今天
 check('有以前的价钱就用以前的（毛仔 4.00，不用照片的 9.90）', pd2.lines[0].priceCents, 400);
 check('没有价钱的鱼用照片上的单价（牛尾 2.50）', pd2.lines[1].priceCents, 250);
 check('照片上的单价不标红（看错了点一下就能改）', [pd2.lines[0].priceFromPhoto, pd2.lines[1].priceFromPhoto, receipts.lineState(pd2.lines[1])], [false, true, '']);
-check('单上的价（9.90）跟以前的（4.00）不一样也不标红', [pd2.lines[0].photoPriceCents, receipts.lineState(pd2.lines[0])], [990, '']);
+check('单上的价（9.90）跟以前的（4.00）不一样 → 标淡黄请她对', [pd2.lines[0].photoPriceCents, receipts.lineState(pd2.lines[0])], [990, 'yellow']);
 pd2.lines.splice(2, 1);
 check('可以直接保存', receipts.validateDraft(pd2), []);
 await receipts.commit(pd2);

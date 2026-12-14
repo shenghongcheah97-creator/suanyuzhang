@@ -49,13 +49,71 @@ export async function compressImage(file, maxSide = 1600, quality = 0.85) { // 0
   canvas.getContext('2d').drawImage(src, 0, 0, w, h);
   src.close?.();
   const blob = await new Promise((res, rej) => canvas.toBlob((b) => (b ? res(b) : rej(new Error('压缩失败'))), 'image/jpeg', quality));
-  return { blob, width: w, height: h };
+  const shotAt = file instanceof Blob ? await exifShotAt(file).catch(() => null) : null;
+  return { blob, width: w, height: h, shotAt };
+}
+
+// 原图 EXIF 里的拍摄时间（DateTimeOriginal，例如 2026:11:20 07:15:02）→ 当地时间的毫秒；没有就 null
+// 只读开头 128KB，不用外部套件。WhatsApp 传来的照片通常已经没有这个
+export async function exifShotAt(file) {
+  const buf = new DataView(await file.slice(0, 131072).arrayBuffer());
+  if (buf.byteLength < 4 || buf.getUint16(0) !== 0xffd8) return null;
+  let off = 2;
+  while (off + 4 <= buf.byteLength) {
+    if (buf.getUint8(off) !== 0xff) return null;
+    const marker = buf.getUint8(off + 1);
+    const len = buf.getUint16(off + 2);
+    if (marker === 0xe1 && off + 10 <= buf.byteLength && buf.getUint32(off + 4) === 0x45786966) return readExifDate(buf, off + 10);
+    if (marker === 0xda) return null;
+    off += 2 + len;
+  }
+  return null;
+}
+function readExifDate(v, tiff) {
+  if (tiff + 8 > v.byteLength) return null;
+  const le = v.getUint16(tiff) === 0x4949;
+  const u16 = (o) => v.getUint16(o, le), u32 = (o) => v.getUint32(o, le);
+  const tag = (ifd, want) => {
+    if (ifd + 2 > v.byteLength) return null;
+    const n = u16(ifd);
+    for (let i = 0; i < n; i++) {
+      const e = ifd + 2 + i * 12;
+      if (e + 12 > v.byteLength) return null;
+      if (u16(e) === want) return e;
+    }
+    return null;
+  };
+  const str = (e) => {
+    const cnt = u32(e + 4), at = tiff + u32(e + 8);
+    if (at + cnt > v.byteLength) return null;
+    let s = '';
+    for (let i = 0; i < cnt; i++) { const c = v.getUint8(at + i); if (!c) break; s += String.fromCharCode(c); }
+    return s;
+  };
+  const ifd0 = tiff + u32(tiff + 4);
+  const sub = tag(ifd0, 0x8769);
+  let e = sub ? tag(tiff + u32(sub + 8), 0x9003) : null; // DateTimeOriginal
+  if (!e) e = tag(ifd0, 0x0132); // DateTime
+  const m = e ? /^(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})/.exec(str(e) || '') : null;
+  if (!m) return null;
+  const t = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+  return Number.isFinite(t) && t > Date.UTC(2000, 0, 1) && t < Date.now() + 86400000 ? t : null;
+}
+
+// 这张照片的拍摄日期（YYYY-MM-DD）：只有照片自己记了、而且不是今天拍的才回传（今天拍的给不了参考）
+export async function photoShotDate(photoId) {
+  if (!photoId) return null;
+  const p = await db.dbGet('photos', photoId);
+  if (!p?.shotAt) return null;
+  const s = todayStr(new Date(p.shotAt));
+  return s === todayStr() ? null : s;
 }
 
 // 照片一拍好就存进本机（还没挂到单据）；识别失败、单没保存，照片都留着
-export async function savePhoto({ blob, width, height }) {
+// shotAt：照片本身记的拍摄时间（从相册选的旧照片才有用；压缩前从原图读，压缩后就没有了）
+export async function savePhoto({ blob, width, height, shotAt = null }) {
   const data = await blob.arrayBuffer(); // 事务外先读好
-  const row = db.newRow({ id: crypto.randomUUID(), receiptId: null, data, mime: 'image/jpeg', width, height, bytes: data.byteLength, takenAt: Date.now(), cloudFileId: null });
+  const row = db.newRow({ id: crypto.randomUUID(), receiptId: null, data, mime: 'image/jpeg', width, height, bytes: data.byteLength, takenAt: Date.now(), shotAt, cloudFileId: null });
   await db.tx(['photos'], 'readwrite', (t) => db.putRow(t, 'photos', row));
   return row.id;
 }
@@ -482,7 +540,10 @@ export async function recognize(blob, items) {
 // 识别结果 → 草稿（和手动开单同一种草稿，同一个开单页）
 export async function toDraft(boat, photoId, ocrLines, meta = {}) {
   const d = await receipts.newDraft(boat, 'photo', photoId);
+  // 日期：每张照片各自读。单上读到就用（请她对一下）；读不到就一定要她自己选，不再自动当成今天
+  // （以前读不到就填今天，同一天拍了好几天的单，全部变成同一天）。照片本身的拍摄日期只当参考给她点
   if (meta.date) { d.date = meta.date; d.dateFromPhoto = true; }
+  else { d.dateUnset = true; d.shotDate = await photoShotDate(photoId); }
   if (meta.no) { d.no = meta.no; d.noFromPhoto = true; }
   d.slipStyle = meta.style || boat.slipStyle || null;
   if (meta.writtenTotalCents != null) d.writtenTotalCents = meta.writtenTotalCents;

@@ -209,6 +209,9 @@ export async function adminLogout() {
 export const listAllFeedback = () => post('/admin/feedback/list', {}, 20000);
 export const markAnyFeedback = (id, done) => post('/admin/feedback/done', { id, done: done ? 1 : 0 }, 20000);
 
+// 登出这个帐号的其他所有手机（旧手机、丢了的手机）；这部手机留着
+export const logoutOthers = () => post('/auth/logout-others', {}, 20000);
+
 export async function logout() {
   if (pushSupported()) {
     // 不等它：浏览器还没装好 service worker 时 ready 会一直等

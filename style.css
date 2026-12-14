@@ -259,6 +259,11 @@ small { font-size: .6em; font-weight: 700; }
 
 .stack { display: flex; flex-direction: column; gap: 12px; }
 .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.row3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+.row3 .btn { padding-left: 4px; padding-right: 4px; }
+p.sub { opacity: .8; font-size: 18px; margin-top: -6px; }
+.hist-row { border-top: 1px solid currentColor; padding-top: 8px; }
+.hist-row:first-of-type { border-top: 0; padding-top: 0; }
 .grow { flex: 1; min-width: 0; }
 
 /* ───── 顶栏 ───── */
@@ -506,6 +511,7 @@ video.photo-big { background: #000; max-height: 80vh; }
 .slip-field { font: inherit; font-size: 22px; font-weight: 800; color: #1a1a1a; background: none; border: 0; border-bottom: 2px dashed var(--slip-line); padding: 2px 4px; min-height: 44px; }
 .slip-field.boat { flex: 1; border-bottom-style: solid; min-height: 0; }
 .slip-field.no { color: #c0392b; }
+.slip-field.unset { color: #fff; background: #c0392b; border-radius: 8px; border-bottom: 0; padding: 2px 10px; }
 .slip-t { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .slip-t .c-n { width: 28px; } .slip-t .c-q { width: 58px; } .slip-t .c-p { width: 62px; } .slip-t .c-a { width: 92px; }
 .slip-t th { background: var(--slip-hbg); color: var(--slip-htext); border: 1.5px solid var(--slip-line); font-size: 17px; font-weight: 800; padding: 6px 0; }

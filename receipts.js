@@ -44,6 +44,82 @@ export function makeLine(item, qtyMilli, priceCents, extra = {}) {
   };
 }
 
+// 单号重复：带着已经存在的那张单，开单页可以给她看
+export class DuplicateNoError extends db.UserError {
+  constructor(r) {
+    super(`这艘船已经有单号 ${r.no} 的单了（${Number(r.date.slice(5, 7))}月${Number(r.date.slice(8))}日，RM ${(r.totalCents / 100).toFixed(2)}）。同一张单不用再存；如果真的是另一张，请改单号。`);
+    this.existing = r;
+  }
+}
+
+// 修改记录里每个版本存的样子：日期、单号、每行（鱼名、公斤、单价）、总数、谁、什么时候
+const HISTORY_MAX = 20;
+export function snapshot(r) {
+  return {
+    at: r.editedAt || r.savedAt || r.createdAt || null, by: r.savedBy || null,
+    date: r.date, no: r.no ?? '', totalCents: sumTotal(r.lines),
+    lines: r.lines.map((l) => [l.itemName, l.qtyMilli, l.priceCents]),
+  };
+}
+
+// 两个版本差在哪里：白话中文一句一句（修改记录用）
+export function describeChange(a, b, fmt) {
+  const out = [];
+  if (a.date !== b.date) out.push(`日期 ${fmt.date(a.date)} → ${fmt.date(b.date)}`);
+  if (String(a.no) !== String(b.no)) out.push(`单号 ${a.no || '（没填）'} → ${b.no || '（没填）'}`);
+  const key = (l) => l[0];
+  const bm = new Map(b.lines.map((l) => [key(l), l]));
+  const am = new Map(a.lines.map((l) => [key(l), l]));
+  for (const l of a.lines) {
+    const n = bm.get(key(l));
+    if (!n) out.push(`删掉「${l[0]}」`);
+    else if (n[1] !== l[1] || n[2] !== l[2]) {
+      const parts = [];
+      if (n[1] !== l[1]) parts.push(`${fmt.qty(l[1])} → ${fmt.qty(n[1])} 公斤`);
+      if (n[2] !== l[2]) parts.push(`单价 RM ${fmt.rm(l[2])} → ${fmt.rm(n[2])}`);
+      out.push(`「${l[0]}」${parts.join('，')}`);
+    }
+  }
+  for (const l of b.lines) if (!am.has(key(l))) out.push(`加了「${l[0]}」`);
+  if (a.totalCents !== b.totalCents) out.push(`总数 RM ${fmt.rm(a.totalCents)} → ${fmt.rm(b.totalCents)}`);
+  return out;
+}
+
+// 同一艘船：这个单号前面最近的单号到它之间，缺了哪些号（最多看 10 号；超过就当是换了一本单簿，不提醒）
+export async function missingNosBefore(boatId, no, exceptId = null) {
+  if (!/^\d{1,9}$/.test(String(no ?? ''))) return [];
+  const n = Number(no);
+  const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
+    .filter((r) => !r.deleted && r.id !== exceptId && /^\d{1,9}$/.test(String(r.no ?? '')));
+  const nums = new Set(rs.map((r) => Number(r.no)));
+  const lower = Math.max(-1, ...[...nums].filter((x) => x < n));
+  if (lower < 0 || n - lower < 2 || n - lower > 10) return [];
+  const miss = [];
+  for (let x = lower + 1; x < n; x++) miss.push(String(x));
+  return miss;
+}
+
+// 同一艘船、同一个单号的另一张（没删的）单；没有就 null
+export async function findSameNo(boatId, no, exceptId = null) {
+  const v = String(no ?? '').trim();
+  if (!v) return null;
+  const rs = await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId));
+  return rs.find((r) => !r.deleted && r.id !== exceptId && String(r.no ?? '') === v) || null;
+}
+
+// 一艘船：最后一次交易的日期、有单但还没标结清的月份（停用渔船前给她看）
+export async function boatOpenMonths(boat) {
+  const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boat.id))).filter((r) => !r.deleted);
+  const last = rs.reduce((m, r) => (r.date > m ? r.date : m), '');
+  const months = new Map();
+  for (const r of rs) {
+    const m = r.date.slice(0, 7);
+    if (boat.settled?.[m]) continue;
+    months.set(m, (months.get(m) || 0) + r.totalCents);
+  }
+  return { last: last || null, count: rs.length, open: [...months.entries()].sort().map(([month, totalCents]) => ({ month, totalCents })) };
+}
+
 export const loadDraft = () => db.getMeta('draft');
 export const saveDraft = (d) => db.setMeta('draft', d);
 export const clearDraft = () => db.delMeta('draft');
@@ -53,8 +129,12 @@ export const clearDraft = () => db.delMeta('draft');
 export function lineState(l) {
   if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
   if (l.checked || !l.confidence) return '';
-  return partsDiffer(l) || writtenDiffers(l) ? 'yellow' : '';
+  return partsDiffer(l) || writtenDiffers(l) || unsure(l) || photoPriceDiffers(l) ? 'yellow' : '';
 }
+// 识别自己说没把握（字太乱、看不清）：medium / low
+export const unsure = (l) => l.confidence === 'medium' || l.confidence === 'low';
+// 单上写的单价跟现在用的不一样（现在用的多半是这条鱼上次的价钱）：可能价钱变了，也可能认错鱼
+export const photoPriceDiffers = (l) => l.photoPriceCents != null && l.priceCents > 0 && l.photoPriceCents !== l.priceCents;
 // 单上分开写的篮子重量（61-30）加起来跟数量不一样：多半是数量读错了
 export const partsDiffer = (l) => l.partsMilli != null && l.qtyMilli != null && l.partsMilli !== l.qtyMilli;
 // 船家已经在单上写了金额，跟算出来的不一样（可能是谁算错了，或数量单价读错了）
@@ -63,7 +143,8 @@ export const writtenDiffers = (l) => l.writtenAmountCents != null && l.qtyMilli 
 // 保存前检查；返回白话中文错误列表（空 = 可以保存）
 export function validateDraft(d) {
   const errs = [];
-  if (!isDateStr(d.date)) errs.push('日期不对，请重新选');
+  if (d.dateUnset) errs.push('单上读不到日期，请先选这张单是哪一天的');
+  else if (!isDateStr(d.date)) errs.push('日期不对，请重新选');
   if (!d.lines.length) errs.push('还没有加任何鱼');
   d.lines.forEach((l, i) => {
     if (!l.itemId) errs.push(`第 ${i + 1} 行还没选鱼名`);
@@ -88,9 +169,22 @@ export async function commit(d) {
   return db.tx(['receipts', 'photos', 'prices', 'itemStats', 'items', 'settings', 'meta', 'conflicts'], 'readwrite', async (t) => {
     let row;
     const touched = new Set(); // 受影响的「鱼 + 日期」，要重算价格
+    // 同一艘船、同一个单号已经有一张（没删的）：多半是同一张单存了两次，直接挡下
+    // 改旧单时单号没改就不挡（旧资料里已经重复的，要让她还能打开来改）
+    const old = d.editingId ? await db.get(t, 'receipts', d.editingId) : null;
+    if (no && (!old || String(old.no ?? '') !== no)) {
+      const same = (await db.getAllByIndex(t, 'receipts', 'boatId', d.boatId)).find((r) => !r.deleted && r.id !== d.editingId && String(r.no ?? '') === no);
+      if (same) throw new DuplicateNoError(same);
+    }
     if (d.editingId) {
-      row = await db.get(t, 'receipts', d.editingId);
+      row = old;
       if (!row) throw new db.UserError('这张单找不到了');
+      // 修改记录：改之前的样子留下来（最多 20 次），看得到谁、什么时候改了什么
+      const before = snapshot(row);
+      const after = snapshot({ ...row, no, date: d.date, lines });
+      if (JSON.stringify({ ...before, at: 0, by: 0 }) !== JSON.stringify({ ...after, at: 0, by: 0 })) {
+        row.history = [...(row.history || []), before].slice(-HISTORY_MAX);
+      }
       // 改单途中，别的手机改过的版本被同步进来了：以她这份为准，被盖掉的那份另存，不丢
       if ('baseSeq' in d && (row.serverSeq ?? null) !== d.baseSeq) {
         await db.putRaw(t, 'conflicts', { id: `receipts|${row.id}|${Date.now()}`, store: 'receipts', rowId: row.id, local: structuredClone(row), at: Date.now(), resolved: 0 });
@@ -104,6 +198,7 @@ export async function commit(d) {
       photoId: d.photoId || null, source: d.source || 'manual', savedAt: db.stamp(), slipStyle: d.slipStyle || null,
       grid: d.grid || null, writtenTotalCents: d.writtenTotalCents ?? null, // 照片上的格子位置（照片上写金额用）、单上写的总计
       editedAt: d.editingId ? Date.now() : null,
+      savedBy: d.by || row.savedBy || null, // 哪一部手机存的（设定里可以取名，例如「妈妈的手机」）
     });
     await db.putRow(t, 'receipts', row);
 
