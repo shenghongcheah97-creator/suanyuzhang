@@ -973,9 +973,24 @@ function datePickBox(d, onPicked) {
   picker.addEventListener('change', () => pick(picker.value));
   const today = todayStr();
   const quick = [[today, '今天'], [addDays(today, -1), '昨天'], [addDays(today, -2), '前天']];
+  // 按前后单号推日期：单簿的号是按日子排的，前后两张的日期就是这张的范围
+  const guess = h('div', { class: 'stack' });
+  receipts.neighborDates(d.boatId, d.no, d.editingId).then(({ prev, next }) => {
+    const md = (x) => `${x.no} 是 ${formatDateCN(x.date)}`;
+    const days = receipts.datesBetween(prev, next, addDays);
+    const parts = [];
+    if (prev && next) parts.push(h('div', null, `按单号推算：前一张 ${md(prev)}，后一张 ${md(next)}。`));
+    else if (prev) parts.push(h('div', null, `前一张单 ${md(prev)}。`));
+    else if (next) parts.push(h('div', null, `后一张单 ${md(next)}。`));
+    if (days.length === 1) parts.push(btn(`应该是 ${formatDateCN(days[0])}，用这天`, () => pick(days[0])));
+    else if (days.length) parts.push(h('div', { class: 'row3' }, ...days.map((v) => btn(formatDateCN(v), () => pick(v), 'plain'))));
+    else if (prev && !next) parts.push(btn(`和前一张同一天（${formatDateCN(prev.date)}）`, () => pick(prev.date), 'plain'));
+    guess.replaceChildren(...parts);
+  }).catch(() => {});
   return h('div', { class: 'hint red stack' },
     h('b', null, '单上读不到日期，这张单是哪一天的？'),
     h('div', null, '请看纸单上写的日期再选，不要直接按今天。'),
+    guess,
     d.shotDate ? btn(`照片是 ${formatDateCN(d.shotDate)} 拍的，用这天`, () => pick(d.shotDate), 'plain') : null,
     h('div', { class: 'row3' }, ...quick.map(([v, label]) => btn(`${label}（${Number(v.slice(8))}日）`, () => pick(v), 'plain'))),
     btn([icon('calendar'), '选别的日子'], () => { try { picker.showPicker(); } catch { picker.focus(); picker.click(); } }, 'plain'),

@@ -99,6 +99,29 @@ export async function missingNosBefore(boatId, no, exceptId = null) {
   return miss;
 }
 
+// 同一艘船：这个单号前后最近、日期已定的单（相差 20 号以内），用来推这张单大概是哪天的
+export async function neighborDates(boatId, no, exceptId = null) {
+  if (!boatId || !/^\d{1,9}$/.test(String(no ?? ''))) return { prev: null, next: null };
+  const n = Number(no);
+  const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
+    .filter((r) => !r.deleted && r.id !== exceptId && r.date && /^\d{1,9}$/.test(String(r.no ?? '')))
+    .map((r) => ({ no: String(r.no), n: Number(r.no), date: r.date }))
+    .filter((r) => r.n !== n && Math.abs(r.n - n) <= 20);
+  const before = rs.filter((r) => r.n < n).sort((a, b) => b.n - a.n)[0] || null;
+  const after = rs.filter((r) => r.n > n).sort((a, b) => a.n - b.n)[0] || null;
+  // 前后两张日期对不上（前面的比后面的晚），说明有一张日期本身就错了，不拿来推
+  if (before && after && before.date > after.date) return { prev: null, next: null };
+  return { prev: before && { no: before.no, date: before.date }, next: after && { no: after.no, date: after.date } };
+}
+
+// 按前后单号推出来的可能日期（最多 5 天）；推不出就空
+export function datesBetween(prev, next, addDaysFn) {
+  if (!prev || !next) return [];
+  const out = [];
+  for (let d = prev.date; d <= next.date && out.length < 6; d = addDaysFn(d, 1)) out.push(d);
+  return out.length <= 5 ? out : [];
+}
+
 // 同一艘船、同一个单号的另一张（没删的）单；没有就 null
 export async function findSameNo(boatId, no, exceptId = null) {
   const v = String(no ?? '').trim();
