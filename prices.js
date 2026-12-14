@@ -10,7 +10,7 @@
 // prices 是推算表，删除记录用真删除没关系，随时可以从单据重建。
 
 import { tx, req, getAll, getAllByIndex, putRaw, delRaw, clearStore } from './db.js';
-import { todayStr } from './calc.js';
+import { todayStr, heldDupIds } from './calc.js';
 
 export const priceId = (boatId, itemId, date) => `${boatId}|${itemId}|${date}`;
 
@@ -27,8 +27,9 @@ export function getPriceAsOf(boatId, itemId, date, t) {
 // 从一批单据里，挑出每条鱼当天「最后保存那张单的最后一行」的单价
 function pickPrices(receipts) {
   const best = new Map(); // key → { savedAt, id, priceCents, boatId, itemId, date }
+  const held = heldDupIds(receipts); // 重复存的单（等她选）不算
   for (const r of receipts) {
-    if (r.deleted) continue;
+    if (r.deleted || held.has(r.id)) continue;
     const lastPrice = new Map();
     for (const l of r.lines) lastPrice.set(l.itemId, l.priceCents);
     for (const [itemId, priceCents] of lastPrice) {

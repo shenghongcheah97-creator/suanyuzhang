@@ -10,7 +10,7 @@
 //   图上原文、识别配对到的鱼、识别把握、她点开核对过、单价是照片上读的（这条鱼以前没有价钱）、单上写的单价
 
 import * as db from './db.js';
-import { lineAmount, sumTotal, todayStr, isDateStr } from './calc.js';
+import { lineAmount, sumTotal, todayStr, isDateStr, normNo, dupGroups, heldDupIds, sameContent } from './calc.js';
 import { rebuildDayPrice, rebuildAllPrices } from './prices.js';
 import { nextReceiptNo, rebuildItemStatsForBoat, rebuildAllItemStats, learnAlias } from './boats.js';
 
@@ -148,15 +148,17 @@ export async function farNo(boatId, no, exceptId = null) {
 
 // 同一艘船、同一个单号的另一张（没删的）单；没有就 null
 export async function findSameNo(boatId, no, exceptId = null) {
-  const v = String(no ?? '').trim();
+  const v = normNo(no);
   if (!v) return null;
   const rs = await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId));
-  return rs.find((r) => !r.deleted && r.id !== exceptId && String(r.no ?? '') === v) || null;
+  return rs.find((r) => !r.deleted && r.id !== exceptId && normNo(r.no) === v) || null;
 }
 
 // 一艘船：最后一次交易的日期、有单但还没标结清的月份（停用渔船前给她看）
 export async function boatOpenMonths(boat) {
-  const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boat.id))).filter((r) => !r.deleted);
+  const raw = await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boat.id));
+  const held = heldDupIds(raw);
+  const rs = raw.filter((r) => !r.deleted && !held.has(r.id));
   const last = rs.reduce((m, r) => (r.date > m ? r.date : m), '');
   const months = new Map();
   for (const r of rs) {
@@ -219,8 +221,8 @@ export async function commit(d) {
     // 同一艘船、同一个单号已经有一张（没删的）：多半是同一张单存了两次，直接挡下
     // 改旧单时单号没改就不挡（旧资料里已经重复的，要让她还能打开来改）
     const old = d.editingId ? await db.get(t, 'receipts', d.editingId) : null;
-    if (no && (!old || String(old.no ?? '') !== no)) {
-      const same = (await db.getAllByIndex(t, 'receipts', 'boatId', d.boatId)).find((r) => !r.deleted && r.id !== d.editingId && String(r.no ?? '') === no);
+    if (no && (!old || normNo(old.no) !== normNo(no))) {
+      const same = (await db.getAllByIndex(t, 'receipts', 'boatId', d.boatId)).find((r) => !r.deleted && r.id !== d.editingId && normNo(r.no) === normNo(no));
       if (same) throw new DuplicateNoError(same);
     }
     if (d.editingId) {
@@ -238,7 +240,7 @@ export async function commit(d) {
       }
       for (const l of row.lines) touched.add(l.itemId + '\n' + row.date);
     } else {
-      row = db.newRow({ id: d.draftId, editedAt: null });
+      row = db.newRow({ id: d.draftId, editedAt: null, createdAt: Date.now() }); // 第一次存的时间：两部手机存了同一张单时，留先存的
     }
     Object.assign(row, {
       no, date: d.date, boatId: d.boatId, boatName: d.boatName, lines, totalCents,
@@ -272,24 +274,69 @@ export async function commit(d) {
   });
 }
 
-// 软删除 / 还原：单据和它的照片一起，价格和使用次数跟着重算
+// 软删除 / 还原：单据和它的照片一起，价格和使用次数跟着重算（必须在含这几个表的读写事务里）
+const DEL_STORES = ['receipts', 'photos', 'prices', 'itemStats', 'items'];
+async function markDeleted(t, r, deleted, extra = {}) {
+  r.deleted = deleted;
+  Object.assign(r, extra);
+  if (!deleted) delete r.dupOf; // 从回收站拿回来：不再是「重复存的」
+  await db.putRow(t, 'receipts', r);
+  if (r.photoId) {
+    const p = await db.get(t, 'photos', r.photoId);
+    if (p && p.deleted !== deleted) { p.deleted = deleted; await db.putRow(t, 'photos', p); } // 照片资料本身永远留着
+  }
+}
+async function rebuildFor(t, rs) {
+  for (const r of rs) for (const itemId of new Set(r.lines.map((l) => l.itemId))) await rebuildDayPrice(t, r.boatId, itemId, r.date);
+  for (const boatId of new Set(rs.map((r) => r.boatId))) await rebuildItemStatsForBoat(t, boatId);
+}
 async function setDeleted(id, deleted) {
-  return db.tx(['receipts', 'photos', 'prices', 'itemStats', 'items'], 'readwrite', async (t) => {
+  return db.tx(DEL_STORES, 'readwrite', async (t) => {
     const r = await db.get(t, 'receipts', id);
     if (!r || r.deleted === deleted) return r;
-    r.deleted = deleted;
-    await db.putRow(t, 'receipts', r);
-    if (r.photoId) {
-      const p = await db.get(t, 'photos', r.photoId);
-      if (p && p.deleted !== deleted) { p.deleted = deleted; await db.putRow(t, 'photos', p); } // 照片资料本身永远留着
-    }
-    for (const itemId of new Set(r.lines.map((l) => l.itemId))) await rebuildDayPrice(t, r.boatId, itemId, r.date);
-    await rebuildItemStatsForBoat(t, r.boatId);
+    await markDeleted(t, r, deleted);
+    await rebuildFor(t, [r]);
     return r;
   });
 }
 export const deleteReceipt = (id) => setDeleted(id, 1);
 export const restoreReceipt = (id) => setDeleted(id, 0);
+
+// ───────── 同一张单存了两次 ─────────
+// 两部手机各自存了同一张单（离线时互相看不到，所以保存时挡不了），同步回来后：
+//   内容一模一样 → 自动只留一张（另一张进回收站，30 天内拿得回来）
+//   有一点不一样（例如有人打错一个数字）→ 先只算一张的钱，另一张等她选留哪张
+// 每部手机算出来留的是同一张（有照片的、先存的），所以两部手机一起做也不会打架
+export async function resolveDups({ rebuild = true } = {}) {
+  return db.tx(DEL_STORES, 'readwrite', async (t) => {
+    const merged = [];
+    for (const g of dupGroups(await db.getAll(t, 'receipts'))) {
+      for (const r of g.others) {
+        if (!sameContent(g.keep, r)) continue;
+        await markDeleted(t, r, 1, { dupOf: g.keep.id });
+        merged.push({ id: r.id, keepId: g.keep.id, boatName: g.keep.boatName, no: g.keep.no, by: r.savedBy || null });
+      }
+    }
+    if (merged.length && rebuild) await rebuildFor(t, await Promise.all(merged.map((m) => db.get(t, 'receipts', m.keepId))));
+    return merged;
+  });
+}
+
+// 还没选的重复单：[{ keep, others }]（keep 是现在算钱的那张）
+export const listDupGroups = async () => dupGroups(await db.dbGetAll('receipts'));
+
+// 她选了留 keepId 这张：同一艘船、同一个单号的其他张都进回收站
+export async function keepDup(keepId) {
+  return db.tx(DEL_STORES, 'readwrite', async (t) => {
+    const keep = await db.get(t, 'receipts', keepId);
+    if (!keep || keep.deleted) throw new db.UserError('这张单找不到了');
+    const drop = (await db.getAllByIndex(t, 'receipts', 'boatId', keep.boatId))
+      .filter((r) => !r.deleted && r.id !== keep.id && normNo(r.no) && normNo(r.no) === normNo(keep.no));
+    for (const r of drop) await markDeleted(t, r, 1, { dupOf: keep.id });
+    await rebuildFor(t, [keep, ...drop]);
+    return drop.length;
+  });
+}
 
 // 导入备份、换手机恢复后：价格和使用次数全部从单据重建
 export const rebuildAllDerived = () => db.tx(['receipts', 'prices', 'itemStats'], 'readwrite', async (t) => {
@@ -302,8 +349,11 @@ export const getReceipt = (id) => db.dbGet('receipts', id);
 
 const newestFirst = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.savedAt || 0) - (a.savedAt || 0));
 
+// 算钱用的单：没删的；同一张单存了两次的只算一张（另一张在「重复的单」等她选）
 export async function listReceipts() {
-  return (await db.dbGetAll('receipts')).filter((r) => !r.deleted).sort(newestFirst);
+  const all = await db.dbGetAll('receipts');
+  const held = heldDupIds(all);
+  return all.filter((r) => !r.deleted && !held.has(r.id)).sort(newestFirst);
 }
 
 // 回收站：30 天内删掉的；超过 30 天只是不显示，资料和照片都不真删
@@ -316,8 +366,8 @@ export async function listTrash() {
 export function findDuplicateNos(receipts) {
   const groups = new Map();
   for (const r of receipts) {
-    if (r.deleted || !r.no) continue;
-    const k = r.boatId + '|' + r.no;
+    if (r.deleted || !normNo(r.no)) continue;
+    const k = r.boatId + '|' + normNo(r.no);
     groups.set(k, [...(groups.get(k) || []), r.id]);
   }
   const out = new Set();

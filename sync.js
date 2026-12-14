@@ -10,7 +10,7 @@
 // 时机：打开 App、保存后、App 开着时每 5 分钟、网络恢复、切回 App；不依赖关掉后的背景同步（iPhone 不支持）
 
 import * as db from './db.js';
-import { rebuildAllDerived } from './receipts.js';
+import { rebuildAllDerived, resolveDups } from './receipts.js';
 import { todayStr } from './calc.js';
 
 // Google 登录的「OAuth 用户端 ID」（公开的），跟 wrangler.toml 的 GOOGLE_CLIENT_ID 要一样
@@ -336,7 +336,7 @@ async function push() {
         if (res.ok) await db.markSynced(store, res.id, local.localRevision, res.seq, res.serverUpdatedAt);
         else if (res.server) lost.push(res.server);
       }
-      if (lost.length && await applyRows(lost)) await rebuildAllDerived();
+      if (lost.length && await applyRows(lost)) await afterNewRows();
     }
   }
 }
@@ -365,8 +365,15 @@ async function pull(onProgress) {
     await db.setMeta('syncCursor', since);
     if (!out.more) break;
   }
-  if (derived) await rebuildAllDerived(); // 价格和使用次数从单据重算
+  if (derived) await afterNewRows(); // 价格和使用次数从单据重算
   return got;
+}
+
+// 别的手机的单进来了：两部手机各存了同一张单的话，一模一样的自动合成一张，不一样的先只算一张等她选
+async function afterNewRows() {
+  const merged = await resolveDups({ rebuild: false });
+  await rebuildAllDerived();
+  if (merged.length && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('dups-merged', { detail: merged }));
 }
 
 // 把云端的资料写进本机。本机有改过还没上传的 → 冲突：云端优先，本机那份另存，不丢
@@ -378,7 +385,8 @@ async function applyRows(rows) {
       if (!db.SYNC_STORES.includes(r.tbl) || typeof r.id !== 'string' || !r.data || typeof r.data !== 'object') continue;
       const local = await db.get(t, r.tbl, r.id);
       if (local && local.serverSeq === r.seq) continue; // 已经是这个版本（例如自己刚上传的）
-      if (local && local.syncedAt === null) {
+      // 两边都是删掉（例如两部手机都把同一张重复单拿掉）：结果一样，不算冲突
+      if (local && local.syncedAt === null && !(local.deleted && r.deleted)) {
         const { data, ...meta } = local; // 照片图档不放进冲突表
         await db.putRaw(t, 'conflicts', { id: `${r.tbl}|${r.id}|${Date.now()}`, store: r.tbl, rowId: r.id, local: r.tbl === 'photos' ? meta : local, at: Date.now(), resolved: 0 });
       }

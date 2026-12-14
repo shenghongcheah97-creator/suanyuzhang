@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 34; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 35; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -42,6 +42,7 @@ const routes = [
   [/^#\/records$/, pageRecords],
   [/^#\/receipt\/([^/]+)$/, pageReceipt],
   [/^#\/trash$/, pageTrash],
+  [/^#\/dups$/, pageDups],
   [/^#\/boats$/, pageBoats, true],
   [/^#\/boat\/([^/]+)$/, pageBoat, true],
   [/^#\/item\/([^/]+)$/, pageItem, true],
@@ -88,7 +89,13 @@ function startRouter() {
     window.addEventListener('hashchange', () => { pendingRefresh = null; });
     // 登录凭证失效（例如在别处登出了）：回到登录画面，用同一个帐号再登录
     window.addEventListener('need-login', () => { toast('请重新登录', 'error'); showLogin(); });
+    // 另一部手机也存了同一张单、内容一模一样：已经自动只留一张，跟她说一声
+    window.addEventListener('dups-merged', (e) => {
+      const m = e.detail || [];
+      toast(m.length === 1 ? `${m[0].boatName} 单号 ${m[0].no} 两部手机都存了，一模一样，已经合成一张` : `${m.length} 张单两部手机都存了，一模一样，已经合成一张`);
+    });
     routerStarted = true;
+    if (!readOnly()) receipts.resolveDups().catch(() => {}); // 以前就存了两次、一模一样的单：也合成一张
     sync.startAutoSync();
     sync.refreshPush().catch(() => {}); // 推送地址换了就重新登记
     boats.clearDemoCode().catch(() => {});
@@ -550,9 +557,7 @@ async function pageHome(show) {
   const today = todayStr();
   const todays = all.filter((r) => r.date === today);
   const monthTotal = all.filter((r) => monthOf(r.date) === monthOf(today)).reduce((s, r) => s + r.totalCents, 0);
-  const dupIds = receipts.findDuplicateNos(all);
-  const dupCount = dupIds.size;
-  const dupMonth = dupCount ? all.filter((r) => dupIds.has(r.id)).map((r) => r.date).sort().pop() : today;
+  const dupCount = (await receipts.listDupGroups()).length;
   const tile = (ic, text, hash) => btn([icon(ic, 'tile-icon'), h('span', null, text)], () => go(hash), 'home-tile');
   show(
     h('header', { class: 'home-head' },
@@ -569,7 +574,7 @@ async function pageHome(show) {
         }, h('span', { class: 'dot ' + dot }), label),
         h('span', { class: 'wx' }, weatherText()))),
     queue.length ? btn([icon('camera'), `还有 ${queue.length} 张照片没核对`, icon('next')], () => go('#/batch'), 'queue-btn') : null,
-    dupCount ? btn([icon('receipt'), `有 ${dupCount} 张单单号重复（可能存了两次），去看看`, icon('next')], () => { state.recBoat = null; state.recMonth = monthOf(dupMonth); go('#/records'); }, 'queue-btn') : null,
+    dupCount ? btn([icon('receipt'), `有 ${dupCount} 张单存了两次，现在只算一次钱，请选留哪张`, icon('next')], () => go('#/dups'), 'queue-btn') : null,
     ro ? h('div', { class: 'hint' }, '只读模式：只能看，不能改') : null,
     isRestTime() ? h('div', { class: 'rest-note' }, icon('moon'), '很晚了，不要工作了，早点休息吧') : null,
     h('button', { type: 'button', class: 'summary-card', onclick: () => { state.recBoat = null; state.recMonth = monthOf(today); go('#/records'); } },
@@ -1776,6 +1781,8 @@ async function pageReceipt(show, id) {
       await shareOrDownload(blob, `单据照片-${r.date}-${r.boatName}-单号${r.no || '无'}.jpg`);
     }, 'plain')) : null;
   const edit = () => editReceipt(r);
+  const group = r.deleted ? null : (await receipts.listDupGroups()).find((g) => g.others.some((x) => x.id === r.id));
+  const keeper = r.deleted && r.dupOf ? await receipts.getReceipt(r.dupOf) : null;
 
   const del = async () => {
     const ok = await confirmDialog({ title: '删除这张单？', text: `${r.boatName}　单号 ${r.no || '（没填）'}　RM ${formatRM(r.totalCents)}`, ok: '删除', danger: true });
@@ -1792,6 +1799,12 @@ async function pageReceipt(show, id) {
     topBar('单据', () => go(r.deleted ? '#/trash' : '#/records')),
     h('div', { class: 'stack' },
       r.deleted ? h('div', { class: 'hint red' }, '这张单已经删掉，在回收站里') : null,
+      keeper ? h('div', { class: 'hint stack' }, '这张单跟另一张是同一张（单号一样），只留了另一张。',
+        btn('看留下的那张', () => go('#/receipt/' + keeper.id), 'plain')) : null,
+      group ? h('div', { class: 'hint red stack' },
+        h('b', null, `这艘船还有一张单号 ${group.keep.no} 的单（RM ${formatRM(group.keep.totalCents)}），多半是同一张单存了两次。`),
+        h('div', null, '这张现在先不算钱，请选留哪张。'),
+        btn('去选留哪张', () => go('#/dups'), 'plain')) : null,
       r.editedAt ? h('div', { class: 'hint' }, `这张单在 ${formatDateTime(r.editedAt)} 改过${r.savedBy ? `（${r.savedBy}）` : ''}`) : null,
       await slipViewLive(r), photoEl,
       historyBox(r),
@@ -1818,6 +1831,36 @@ function historyBox(r) {
   return section('修改记录', ...rows);
 }
 
+// ═════════ 存了两次的单：选留哪张 ═════════
+// 两部手机各存了同一张单（离线时互相看不到），内容又不完全一样：现在只算一张的钱，请她对着纸单选
+async function pageDups(show) {
+  const groups = await receipts.listDupGroups();
+  const ro = readOnly();
+  const fmt = { date: (v) => formatDateCN(v), qty: (v) => formatQty(v), rm: (v) => formatRM(v) };
+  const keepIt = async (r, n) => {
+    const ok = await confirmDialog({ title: '留这张？', text: `留 RM ${formatRM(r.totalCents)} 这张，另外 ${n} 张放进回收站（30 天内可以还原）。`, ok: '留这张' });
+    if (!ok) return;
+    try { await receipts.keepDup(r.id); toast('好了，只留这一张'); route(); } catch (e) { showError(e); }
+  };
+  const card = (r, i, g) => {
+    const first = receipts.snapshot(r);
+    const diff = i ? receipts.describeChange(receipts.snapshot(g.keep), first, fmt) : [];
+    return h('div', { class: 'card stack' },
+      h('div', { class: 'rec-top' }, h('b', null, i ? '这张现在不算钱' : '这张现在算钱'), h('span', { class: 'money' }, `RM ${formatRM(r.totalCents)}`)),
+      h('div', null, `${formatDateCN(r.date)}　${r.savedBy || '（不知道是哪部手机）'}存的${r.savedAt ? `，${formatDateTime(r.savedAt)}` : ''}${r.photoId ? '，有照片' : ''}`),
+      ...r.lines.map((l) => h('div', null, `${l.itemName}　${formatQty(l.qtyMilli)} 公斤 × RM ${formatRM(l.priceCents)}`)),
+      diff.length ? h('div', { class: 'hint' }, h('b', null, '跟上面那张不一样的地方：'), ...diff.map((t) => h('div', null, t))) : null,
+      btn('看这张单', () => go('#/receipt/' + r.id), 'plain'),
+      ro ? null : btn('对着纸单，这张是对的：留这张', () => keepIt(r, g.others.length), 'primary'));
+  };
+  show(
+    topBar('存了两次的单', () => go('#/home')),
+    groups.length ? h('p', { class: 'step' }, '同一艘船、同一个单号的单有两张，多半是两部手机都存了。现在每组只算一张的钱。请对着纸单，留对的那张。') : null,
+    groups.length ? h('div', { class: 'stack' }, groups.map((g) => section(`${g.keep.boatName}　单号 ${g.keep.no}`,
+      ...[g.keep, ...g.others].map((r, i) => card(r, i, g)),
+      ro ? null : btn('两张都是真的单：改单号', () => editReceipt(g.others[0]), 'plain')))) : h('p', { class: 'big-text' }, '没有存了两次的单。'));
+}
+
 async function pageTrash(show) {
   const list = await receipts.listTrash();
   show(
@@ -1827,6 +1870,7 @@ async function pageTrash(show) {
       h('div', { class: 'rec-top' }, h('span', null, `单号 ${r.no || '（没填）'}`), h('span', null, formatDateCN(r.date))),
       h('div', { class: 'rec-top' }, h('span', null, r.boatName), h('span', { class: 'money' }, `RM ${formatRM(r.totalCents)}`)),
       h('div', null, `删掉的时间：${formatDateTime(r.updatedAt)}`),
+      r.dupOf ? h('div', { class: 'hint' }, '同一张单存了两次，这是多出来的那张') : null,
       readOnly() ? null : btn('还原这张单', async () => {
         try { await receipts.restoreReceipt(r.id); toast('已还原'); route(); } catch (e) { showError(e); }
       }, 'primary')))) : h('p', { class: 'big-text' }, '回收站是空的。'));
@@ -2367,7 +2411,7 @@ async function pageSettings(show) {
 const FEEDBACK_TAGS = ['字太小', '看不懂', '算错钱', '拍照认不出', '太慢', '按错了', '其他']; // 跟 worker.js 的一样
 const PAGE_NAMES = [['#/home', '主页'], ['#/new', '开新单'], ['#/batch', '拍很多张'], ['#/edit', '开单页'], ['#/confirm', '核对页'],
   ['#/records', '看记录'], ['#/receipt', '单据'], ['#/trash', '回收站'], ['#/boats', '渔船管理'], ['#/boat', '渔船'],
-  ['#/item', '鱼名'], ['#/monthly', '月结'], ['#/settings', '设定'], ['#/conflicts', '需要检查的资料']];
+  ['#/item', '鱼名'], ['#/monthly', '月结'], ['#/settings', '设定'], ['#/conflicts', '需要检查的资料'], ['#/dups', '存了两次的单']];
 const pageName = (hash) => PAGE_NAMES.find(([p]) => hash === p || hash.startsWith(p + '/'))?.[1] || '主页';
 
 const whoAmI = () => { const s = state.settings || {}; return String(s.name || s.loginName || s.email || '').slice(0, 40); };

@@ -115,3 +115,44 @@ export function formatDateTime(ms) {
   const d = new Date(ms);
   return `${formatDateCN(todayStr(d))} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
+
+// ───────── 同一张单存了两次（两部手机各存一次、或旧版没挡下）─────────
+// 单号比对：前后空格不算，纯数字的前面的 0 不算（06006 = 6006）
+export function normNo(no) {
+  const s = String(no ?? '').trim();
+  return /^\d+$/.test(s) ? s.replace(/^0+(?=\d)/, '') : s;
+}
+// 第一次存的时间（改过的单看修改记录里最早那版）
+export const firstSaved = (r) => r.createdAt ?? r.history?.[0]?.at ?? r.savedAt ?? 0;
+// 同一组里留哪张：有照片的先，再来是先存的，最后看 id —— 每部手机算出来都一样
+const keepOrder = (a, b) => (!!b.photoId - !!a.photoId) || (firstSaved(a) - firstSaved(b)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+// 同一艘船、同一个单号、没删的单超过一张：[{ keep, others: [...] }]
+export function dupGroups(receipts) {
+  const m = new Map();
+  for (const r of receipts) {
+    if (r.deleted) continue;
+    const no = normNo(r.no);
+    if (!no) continue;
+    const k = r.boatId + '|' + no;
+    m.set(k, [...(m.get(k) || []), r]);
+  }
+  const out = [];
+  for (const rs of m.values()) {
+    if (rs.length < 2) continue;
+    const [keep, ...others] = [...rs].sort(keepOrder);
+    out.push({ keep, others });
+  }
+  return out;
+}
+// 先不算钱的那几张（等她选留哪张）的 id
+export function heldDupIds(receipts) {
+  const out = new Set();
+  for (const g of dupGroups(receipts)) for (const r of g.others) out.add(r.id);
+  return out;
+}
+// 两张单内容一模一样（日期、每条鱼的公斤和单价）：一定是同一张单存了两次
+export function sameContent(a, b) {
+  if (a.date !== b.date || a.lines.length !== b.lines.length) return false;
+  const key = (r) => r.lines.map((l) => `${l.itemId}|${l.qtyMilli}|${l.priceCents}`).sort().join('\n');
+  return key(a) === key(b);
+}

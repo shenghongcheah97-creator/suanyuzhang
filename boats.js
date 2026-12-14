@@ -3,6 +3,7 @@
 // 渔船和鱼名可停用或软删除；旧单存的是快照，改名、停用、删除都不影响旧单
 
 import * as db from './db.js';
+import { heldDupIds } from './calc.js';
 
 export const SEED_ITEMS = [
   '毛仔', '大蓝成', '牛腩', '利仔', '成仔', '什鱼', '三班', '双牙', '目空', '咕',
@@ -214,8 +215,9 @@ export async function nextReceiptNo(boatId) {
 // 每张未删除单据用到某条鱼算一次
 function countUsage(receipts) {
   const m = new Map();
+  const held = heldDupIds(receipts); // 重复存的单（等她选）不算
   for (const r of receipts) {
-    if (r.deleted) continue;
+    if (r.deleted || held.has(r.id)) continue;
     for (const id of new Set(r.lines.map((l) => l.itemId))) {
       const s = m.get(id) || { usageCount: 0, lastUsedAt: 0 };
       s.usageCount++;
