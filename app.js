@@ -550,6 +550,9 @@ async function pageHome(show) {
   const today = todayStr();
   const todays = all.filter((r) => r.date === today);
   const monthTotal = all.filter((r) => monthOf(r.date) === monthOf(today)).reduce((s, r) => s + r.totalCents, 0);
+  const dupIds = receipts.findDuplicateNos(all);
+  const dupCount = dupIds.size;
+  const dupMonth = dupCount ? all.filter((r) => dupIds.has(r.id)).map((r) => r.date).sort().pop() : today;
   const tile = (ic, text, hash) => btn([icon(ic, 'tile-icon'), h('span', null, text)], () => go(hash), 'home-tile');
   show(
     h('header', { class: 'home-head' },
@@ -566,6 +569,7 @@ async function pageHome(show) {
         }, h('span', { class: 'dot ' + dot }), label),
         h('span', { class: 'wx' }, weatherText()))),
     queue.length ? btn([icon('camera'), `还有 ${queue.length} 张照片没核对`, icon('next')], () => go('#/batch'), 'queue-btn') : null,
+    dupCount ? btn([icon('receipt'), `有 ${dupCount} 张单单号重复（可能存了两次），去看看`, icon('next')], () => { state.recBoat = null; state.recMonth = monthOf(dupMonth); go('#/records'); }, 'queue-btn') : null,
     ro ? h('div', { class: 'hint' }, '只读模式：只能看，不能改') : null,
     isRestTime() ? h('div', { class: 'rest-note' }, icon('moon'), '很晚了，不要工作了，早点休息吧') : null,
     h('button', { type: 'button', class: 'summary-card', onclick: () => { state.recBoat = null; state.recMonth = monthOf(today); go('#/records'); } },
@@ -670,11 +674,12 @@ async function reviewQueued(q) {
     await alertDialog('还有一张单没做完，先把那张保存或放弃。');
     return go(draftPage(old));
   }
-  const list = await boats.listBoats(false);
+  const everyBoat = await boats.listBoats(true);
+  const list = everyBoat.filter((x) => x.active);
   const last = state.settings?.lastBoatId;
   const meta = q.raw ? ocr.slipMeta(q.raw) : {};
-  let b = meta.boat ? boats.findBoatByText(list, meta.boat) : null;
-  if (b) toast(`单上写「${meta.boat}」→ ${b.name}`);
+  let b = meta.boat ? boats.findBoatByText(everyBoat, meta.boat) : null; // 停用的船也认：船不卖了，旧单还是会拿来
+  if (b) toast(b.active ? `单上写「${meta.boat}」→ ${b.name}` : `单上写「${meta.boat}」→ ${b.name}（已停用，这张旧单照样记在它名下）`);
   else {
     const NEW = '\u0000new';
     const options = list.map((x) => ({ label: x.name, value: x.id, mark: !meta.boat && x.id === last }));
@@ -754,7 +759,7 @@ async function pageBatch(show) {
     h('div', { class: 'hint' + (q.status === 'failed' ? ' red' : '') }, label[q.status] || ''),
     q.error ? h('p', null, q.error) : null,
     q.status === 'done' ? btn('核对这张', () => review(q), 'primary big') : null,
-    q.status === 'failed' ? btn([icon('pencil'), '对着照片手动输入'], () => review({ ...q, raw: null }), 'primary') : null,
+    q.status === 'failed' || q.status === 'waiting' ? btn([icon('pencil'), '对着照片手动输入'], () => review({ ...q, raw: null }), q.status === 'failed' ? 'primary' : 'plain') : null,
     q.status === 'failed' ? btn('再认一次', async () => { await ocr.retryQueue(q.photoId); ocr.processQueue(onQueueChange); route(); }, 'plain') : null,
     btn('从清单拿掉', () => remove(q), 'danger-outline')));
   show(
@@ -1530,22 +1535,26 @@ async function pageConfirm(show) {
     const orig = d.editingId ? await receipts.getReceipt(d.editingId) : null;
     const blocked = same && (!orig || String(orig.no ?? '') !== String(d.no ?? '').trim());
     const miss = !same && !d.editingId ? await receipts.missingNosBefore(d.boatId, d.no) : [];
+    const far = !same && !d.editingId ? await receipts.farNo(d.boatId, d.no) : null;
     noHint.replaceChildren(
       blocked ? h('div', { class: 'hint red stack' },
         h('b', null, `这艘船已经有单号 ${d.no} 的单（${formatDateCN(same.date)}，RM ${formatRM(same.totalCents)}）。`),
         h('div', null, '同一张单不用存两次。如果真的是另一张，请点上面的单号改掉。'),
         btn('看已经存的那张', () => go('#/receipt/' + same.id), 'plain')) : null,
       same && !blocked ? h('div', { class: 'hint' }, `这艘船还有另一张单号 ${d.no} 的单（${formatDateCN(same.date)}，RM ${formatRM(same.totalCents)}），请看看是不是存了两次。`) : null,
-      miss.length ? h('div', { class: 'hint' }, `单号 ${miss.join('、')} 还没有记到。是漏了单吗？如果那张还没输入，可以不用管。`) : null);
+      miss.length ? h('div', { class: 'hint' }, `单号 ${miss.join('、')} 还没有记到。是漏了单吗？如果那张还没输入，可以不用管。`) : null,
+      far ? h('div', { class: 'hint' }, `单号 ${d.no} 跟这艘船最近的单号 ${far} 差很远，是不是读错了？换了新单簿就不用管。`) : null);
   };
   // 单上读到的日期已经是一个多月前：可能读错了年份或月份
   const oldDate = () => !d.dateUnset && d.dateFromPhoto && d.date < addDays(todayStr(), -35);
+  const futureDate = () => !d.dateUnset && d.dateFromPhoto && d.date > todayStr();
   const dateBox = h('div', { class: 'stack' });
   const paintDate = () => dateBox.replaceChildren(...[
     d.dateUnset ? datePickBox(d, async () => { await receipts.saveDraft(d); await paint(); }) : null,
     !d.dateUnset && d.dateByNo ? h('div', { class: 'hint' }, `单上没有日期，按单号排成 ${formatDateCN(d.date)}`
       + `（前一张 ${d.dateByNo.prev.no} 是 ${formatDateCN(d.dateByNo.prev.date)}，后一张 ${d.dateByNo.next.no} 是 ${formatDateCN(d.dateByNo.next.date)}）。不对的话点上面的日期改。`) : null,
     oldDate() ? h('div', { class: 'hint' }, `单上读到的日期是 ${formatDateCN(d.date)}，已经是一个多月前，请对一下。`) : null,
+    futureDate() ? h('div', { class: 'hint' }, `单上读到的日期是 ${formatDateCN(d.date)}，比今天还晚，可能看错了一个数字，请对一下。`) : null,
   ].filter(Boolean));
   const box = slipPanel(d, { draft: d, copyId: d.draftId, onChange: async () => {
     // 日期是按单号排的、单号又改了：按新单号重排

@@ -380,7 +380,7 @@ const pd2 = await ocr.toDraft(ocrBoat, null, pv);
 pd2.dateUnset = false; // 她选了今天
 check('有以前的价钱就用以前的（毛仔 4.00，不用照片的 9.90）', pd2.lines[0].priceCents, 400);
 check('没有价钱的鱼用照片上的单价（牛尾 2.50）', pd2.lines[1].priceCents, 250);
-check('照片上的单价不标红（看错了点一下就能改）', [pd2.lines[0].priceFromPhoto, pd2.lines[1].priceFromPhoto, receipts.lineState(pd2.lines[1])], [false, true, '']);
+check('照片上的单价不标红，但这条鱼以前没价钱 → 淡黄请她对一下', [pd2.lines[0].priceFromPhoto, pd2.lines[1].priceFromPhoto, receipts.lineState(pd2.lines[1])], [false, true, 'yellow']);
 check('单上的价（9.90）跟以前的（4.00）不一样 → 标淡黄请她对', [pd2.lines[0].photoPriceCents, receipts.lineState(pd2.lines[0])], [990, 'yellow']);
 pd2.lines.splice(2, 1);
 check('可以直接保存', receipts.validateDraft(pd2), []);

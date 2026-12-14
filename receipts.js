@@ -135,6 +135,17 @@ export function datesBetween(prev, next, addDaysFn) {
   return out.length <= 7 ? out : [];
 }
 
+// 单号跟这艘船最近的单号差很远（超过 50 号）：多半是单号读错了（换新单簿也会这样，所以只提醒）
+export async function farNo(boatId, no, exceptId = null) {
+  if (!/^\d{1,9}$/.test(String(no ?? ''))) return null;
+  const n = Number(no);
+  const nums = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
+    .filter((r) => !r.deleted && r.id !== exceptId && /^\d{1,9}$/.test(String(r.no ?? ''))).map((r) => Number(r.no));
+  if (nums.length < 3) return null;
+  const near = nums.reduce((m, x) => (Math.abs(x - n) < Math.abs(m - n) ? x : m), nums[0]);
+  return Math.abs(near - n) > 50 ? String(near) : null;
+}
+
 // 同一艘船、同一个单号的另一张（没删的）单；没有就 null
 export async function findSameNo(boatId, no, exceptId = null) {
   const v = String(no ?? '').trim();
@@ -165,7 +176,7 @@ export const clearDraft = () => db.delMeta('draft');
 export function lineState(l) {
   if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
   if (l.checked || !l.confidence) return '';
-  return partsDiffer(l) || writtenDiffers(l) || unsure(l) || photoPriceDiffers(l) ? 'yellow' : '';
+  return partsDiffer(l) || writtenDiffers(l) || unsure(l) || photoPriceDiffers(l) || l.priceFromPhoto ? 'yellow' : '';
 }
 // 识别自己说没把握（字太乱、看不清）：medium / low
 export const unsure = (l) => l.confidence === 'medium' || l.confidence === 'low';
