@@ -528,6 +528,10 @@ video.photo-big { background: #000; max-height: 80vh; }
 .slip-t .parts { display: block; font-size: 15px; color: #8a8a8a; font-weight: 600; letter-spacing: -.5px; }
 .slip-t tr.red td:not(.amt) { background: #fde6e3; }
 .slip-t tr.yellow td:not(.amt) { background: #fff1cc; }
+/* 要特别对一下的那一格：橙色粗框；价钱跟单上不同时，下面小字写单上的价 */
+.slip-t td.warn { box-shadow: inset 0 0 0 3px #e08a00; }
+.slip-t tr.yellow td.warn:not(.amt) { background: #ffe08a; }
+.slip-t .was { display: block; font-size: 13px; font-weight: 800; color: #a3241c; line-height: 1.1; letter-spacing: 0; }
 .slip-t tr.copied td, .slip-t tr.copied td.amt { background: #ececea; color: #9a9a9a; }
 .slip-t tr.tot td { height: 60px; font-size: 22px; }
 .slip-t .tot-lab { text-align: right; padding-right: 10px; font-size: 20px; font-weight: 800; color: var(--slip-htext); background: var(--slip-hbg); }

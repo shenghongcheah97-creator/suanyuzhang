@@ -10,7 +10,7 @@
 // 时机：打开 App、保存后、App 开着时每 5 分钟、网络恢复、切回 App；不依赖关掉后的背景同步（iPhone 不支持）
 
 import * as db from './db.js';
-import { rebuildAllDerived, resolveDups } from './receipts.js';
+import { rebuildAllDerived, resolveDups, snapshot } from './receipts.js';
 import { todayStr } from './calc.js';
 
 // Google 登录的「OAuth 用户端 ID」（公开的），跟 wrangler.toml 的 GOOGLE_CLIENT_ID 要一样
@@ -380,15 +380,20 @@ async function afterNewRows() {
 // 回传 true 表示单据或鱼名有变，要重算价格和使用次数
 async function applyRows(rows) {
   let derived = false;
+  let clashed = false;
   await db.tx([...db.SYNC_STORES, 'conflicts'], 'readwrite', async (t) => {
     for (const r of rows) {
       if (!db.SYNC_STORES.includes(r.tbl) || typeof r.id !== 'string' || !r.data || typeof r.data !== 'object') continue;
       const local = await db.get(t, r.tbl, r.id);
       if (local && local.serverSeq === r.seq) continue; // 已经是这个版本（例如自己刚上传的）
       // 两边都是删掉（例如两部手机都把同一张重复单拿掉）：结果一样，不算冲突
-      if (local && local.syncedAt === null && !(local.deleted && r.deleted)) {
+      // 两部手机改成一模一样（例如两人都把同一个价钱改对）：结果一样，也不算冲突
+      const sameEdit = r.tbl === 'receipts' && local && !local.deleted && !r.deleted && Array.isArray(local.lines) && Array.isArray(r.data.lines)
+        && JSON.stringify({ ...snapshot(local), at: 0, by: 0 }) === JSON.stringify({ ...snapshot(r.data), at: 0, by: 0 });
+      if (local && local.syncedAt === null && !(local.deleted && r.deleted) && !sameEdit) {
         const { data, ...meta } = local; // 照片图档不放进冲突表
         await db.putRaw(t, 'conflicts', { id: `${r.tbl}|${r.id}|${Date.now()}`, store: r.tbl, rowId: r.id, local: r.tbl === 'photos' ? meta : local, at: Date.now(), resolved: 0 });
+        clashed = true;
       }
       const row = { ...r.data, id: r.id, deleted: r.deleted ? 1 : 0, serverSeq: r.seq, serverUpdatedAt: r.serverUpdatedAt, syncedAt: Date.now(), localRevision: (local?.localRevision || 0) + 1 };
       if (r.tbl === 'photos') {
@@ -399,6 +404,7 @@ async function applyRows(rows) {
       if (r.tbl === 'receipts' || r.tbl === 'items') derived = true;
     }
   });
+  if (clashed && typeof window !== 'undefined' && window.dispatchEvent) window.dispatchEvent(new CustomEvent('conflicts-new'));
   return derived;
 }
 

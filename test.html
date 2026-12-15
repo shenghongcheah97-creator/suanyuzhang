@@ -381,6 +381,25 @@ pd2.dateUnset = false; // 她选了今天
 check('有以前的价钱就用以前的（毛仔 4.00，不用照片的 9.90）', pd2.lines[0].priceCents, 400);
 check('没有价钱的鱼用照片上的单价（牛尾 2.50）', pd2.lines[1].priceCents, 250);
 check('照片上的单价不标红，但这条鱼以前没价钱 → 淡黄请她对一下', [pd2.lines[0].priceFromPhoto, pd2.lines[1].priceFromPhoto, receipts.lineState(pd2.lines[1])], [false, true, 'yellow']);
+// 第 37 版：鱼名是猜的也标黄、哪一格要对加框；两部手机同时改同一张单可以合起来
+{
+  const gi = [{ id: 'g1', name: '白月', aliases: [] }];
+  const gv = ocr.validateOcr({ lines: [{ matchedItemName: '白月', rawText: '日月', qty: 11, price: 9, confidence: 'high' }, { matchedItemName: '白月', rawText: '白月', qty: 11, price: 9, confidence: 'high' }] }, gi);
+  check('单上「日月」配成白月算猜的；单上就写白月不算', gv.map((l) => l.nameGuess), [true, false]);
+  const gl = receipts.makeLine({ id: 'g1', name: '白月' }, 11000, 900, { rawText: '日月', ocrItemId: 'g1', confidence: 'high', checked: false, nameGuess: 1, photoPriceCents: 1000 });
+  check('猜的鱼名有把握也黄；鱼名、价目两格加框', [receipts.lineState(gl), [...receipts.warnCells(gl)].sort()], ['yellow', ['name', 'price']]);
+  const base = { date: '2026-12-18', no: '1', lines: [], history: [] };
+  const L = (n, q, p) => ({ itemId: n, itemName: n, qtyMilli: q, priceCents: p, amountCents: 0 });
+  const X = { ...base, lines: [L('牛腩', 18000, 800), L('金板', 12000, 700)] };
+  const H = [receipts.snapshot(X)];
+  const A = { ...X, history: H, lines: [L('牛腩', 18000, 850), L('金板', 12000, 750)] };
+  const B = { ...X, history: H, lines: [L('牛腩', 19000, 800), L('金板', 12000, 700)] };
+  const m = receipts.mergeEdits(A, B);
+  check('一部改单价、一部改数量：合起来两边都在', [m.clash, m.lines.map((l) => [l.qtyMilli, l.priceCents, l.amountCents])], [[], [[19000, 850, 16150], [12000, 750, 9000]]]);
+  const C = { ...X, history: H, lines: [L('牛腩', 18500, 800), L('金板', 12000, 700)] };
+  check('同一格两边改成不一样：合不起来', receipts.mergeEdits(B, C).clash, ['第 1 行「牛腩」的数量']);
+  check('找不到改之前的样子：合不起来', receipts.mergeEdits({ ...A, history: [] }, B).clash.length, 1);
+}
 check('单上的价（9.90）跟以前的（4.00）不一样 → 标淡黄请她对', [pd2.lines[0].photoPriceCents, receipts.lineState(pd2.lines[0])], [990, 'yellow']);
 pd2.lines.splice(2, 1);
 check('可以直接保存', receipts.validateDraft(pd2), []);

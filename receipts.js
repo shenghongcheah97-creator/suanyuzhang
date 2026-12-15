@@ -178,7 +178,19 @@ export const clearDraft = () => db.delMeta('draft');
 export function lineState(l) {
   if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
   if (l.checked || !l.confidence) return '';
-  return partsDiffer(l) || writtenDiffers(l) || unsure(l) || photoPriceDiffers(l) || l.priceFromPhoto ? 'yellow' : '';
+  return partsDiffer(l) || writtenDiffers(l) || unsure(l) || nameGuessed(l) || photoPriceDiffers(l) || l.priceFromPhoto ? 'yellow' : '';
+}
+// 单上的字跟鱼名、别名都对不上，是猜的：识别常常这时候连数字也一起看错，就算它说有把握也标黄
+export const nameGuessed = (l) => !!l.nameGuess && !!l.itemId && l.itemId === l.ocrItemId;
+// 哪一格要她特别对一下（表格里那一格加框）：name / qty / price / amt
+export function warnCells(l) {
+  const c = new Set();
+  if (l.checked || !l.confidence) return c;
+  if (nameGuessed(l)) c.add('name');
+  if (partsDiffer(l)) c.add('qty');
+  if (photoPriceDiffers(l) || l.priceFromPhoto) c.add('price');
+  if (writtenDiffers(l)) c.add('amt');
+  return c;
 }
 // 识别自己说没把握（字太乱、看不清）：medium / low
 export const unsure = (l) => l.confidence === 'medium' || l.confidence === 'low';
@@ -228,6 +240,7 @@ export async function commit(d) {
     if (d.editingId) {
       row = old;
       if (!row) throw new db.UserError('这张单找不到了');
+      const otherCopy = structuredClone(row); // 另一部手机改的那份（还没加她这次的修改记录），冲突时另存用
       // 修改记录：改之前的样子留下来（最多 20 次），看得到谁、什么时候改了什么
       const before = snapshot(row);
       const after = snapshot({ ...row, no, date: d.date, lines });
@@ -236,7 +249,7 @@ export async function commit(d) {
       }
       // 改单途中，别的手机改过的版本被同步进来了：以她这份为准，被盖掉的那份另存，不丢
       if ('baseSeq' in d && (row.serverSeq ?? null) !== d.baseSeq) {
-        await db.putRaw(t, 'conflicts', { id: `receipts|${row.id}|${Date.now()}`, store: 'receipts', rowId: row.id, local: structuredClone(row), at: Date.now(), resolved: 0 });
+        await db.putRaw(t, 'conflicts', { id: `receipts|${row.id}|${Date.now()}`, store: 'receipts', rowId: row.id, local: otherCopy, at: Date.now(), resolved: 0 });
       }
       for (const l of row.lines) touched.add(l.itemId + '\n' + row.date);
     } else {
@@ -373,4 +386,86 @@ export function findDuplicateNos(receipts) {
   const out = new Set();
   for (const ids of groups.values()) if (ids.length > 1) ids.forEach((id) => out.add(id));
   return out;
+}
+
+// ───────── 两部手机同时改同一张单 ─────────
+// 两份都从同一个旧版本改过来：找出那个旧版本（两边修改记录里都有的、最近的那一份）
+const snapKey = (s) => JSON.stringify(s);
+const snapLine = (x) => [x[0], x[1], x[2], x[3] || 0];
+const liveLine = (l) => [l.itemName, l.qtyMilli, l.priceCents, l.deductMilli || 0];
+export function commonBase(a, b) {
+  const hb = new Set((b.history || []).map(snapKey));
+  const ha = a.history || [];
+  for (let i = ha.length - 1; i >= 0; i--) if (hb.has(snapKey(ha[i]))) return ha[i];
+  return null;
+}
+
+// 两边改的地方不一样（例如一部改数量、一部改单价）就合起来，两边改的都留下；
+// 同一格两边改成不同的数，或者行数两边都变了，就合不起来，要她自己选一份
+// cur = 现在在用的那份；other = 被挤掉的那份。回传 { lines, no, date, clash: [白话], changes: { cur: [...], other: [...] } }
+export function mergeEdits(cur, other) {
+  const out = { clash: [], lines: null, no: null, date: null };
+  if (!cur || !other) { out.clash.push('其中一份已经没有了'); return out; }
+  if (!!cur.deleted !== !!other.deleted) { out.clash.push('一部手机把这张单删掉了，另一部还在改'); return out; }
+  const base = commonBase(cur, other);
+  if (!base) { out.clash.push('找不到两部手机改之前的样子'); return out; }
+  const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+  const pick = (label, b, x, y) => {
+    if (same(x, y) || same(y, b)) return x; // 两边一样，或另一部没改：用现在的
+    if (same(x, b)) return y; // 现在这份没改这一格：用另一部改的
+    out.clash.push(label);
+    return x;
+  };
+  out.no = pick('单号', String(base.no ?? ''), String(cur.no ?? ''), String(other.no ?? ''));
+  out.date = pick('日期', base.date, cur.date, other.date);
+  const bl = base.lines.map(snapLine);
+  const cl = cur.lines.map(liveLine);
+  const ol = other.lines.map(liveLine);
+  if (bl.length !== cl.length || bl.length !== ol.length) {
+    if (same(cl, bl)) out.lines = other.lines.map((l) => ({ ...l }));
+    else if (same(ol, bl) || same(cl, ol)) out.lines = cur.lines.map((l) => ({ ...l }));
+    else out.clash.push('两部手机都加了或删了鱼');
+  } else {
+    out.lines = cur.lines.map((l, i) => {
+      const o = other.lines[i];
+      const fish = pick(`第 ${i + 1} 行鱼名`, bl[i][0], cl[i][0], ol[i][0]);
+      const nameFrom = fish === cl[i][0] ? l : o;
+      const x = {
+        ...l, itemId: nameFrom.itemId, itemName: nameFrom.itemName,
+        qtyMilli: pick(`第 ${i + 1} 行「${fish}」的数量`, bl[i][1], cl[i][1], ol[i][1]),
+        priceCents: pick(`第 ${i + 1} 行「${fish}」的单价`, bl[i][2], cl[i][2], ol[i][2]),
+      };
+      const ded = pick(`第 ${i + 1} 行「${fish}」扣的公斤`, bl[i][3], cl[i][3], ol[i][3]);
+      if (ded) { x.deductMilli = ded; x.deductSet = 1; } else { delete x.deductMilli; delete x.deductSet; }
+      x.amountCents = lineAmount(x.qtyMilli, x.priceCents);
+      return x;
+    });
+  }
+  if (out.clash.length) out.lines = null;
+  out.base = base;
+  return out;
+}
+
+// 她按了「两边都要」：合起来的那份当成新的修改存下（修改记录多一笔），同步时传上去
+export async function applyMerge(conflictId, by = null) {
+  const res = await db.tx(['receipts', 'conflicts'], 'readwrite', async (t) => {
+    const c = await db.get(t, 'conflicts', conflictId);
+    if (!c || c.resolved || c.store !== 'receipts') throw new db.UserError('这笔已经处理过了');
+    const cur = await db.get(t, 'receipts', c.rowId);
+    const m = mergeEdits(cur, c.local);
+    if (m.clash.length) throw new db.UserError('两部手机改了同一格，合不起来，请选一份');
+    const before = snapshot(cur);
+    const row = { ...cur, no: m.no, date: m.date, lines: m.lines, totalCents: sumTotal(m.lines), editedAt: Date.now(), savedBy: by || cur.savedBy || null, merged: 1 };
+    row.history = [...(cur.history || []), before].slice(-HISTORY_MAX);
+    await db.putRow(t, 'receipts', row);
+    await db.putRaw(t, 'conflicts', { ...c, resolved: 1, merged: 1, resolvedAt: Date.now() });
+    return row;
+  });
+  await rebuildAllDerived();
+  return res;
+}
+
+// 还没处理的「两部手机同时改」的单：首页、单据页提醒用
+export async function pendingReceiptConflicts() {
+  return (await db.listConflicts()).filter((c) => c.store === 'receipts');
 }

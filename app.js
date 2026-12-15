@@ -27,7 +27,7 @@ const readOnly = () => !!state.settings?.readOnly;
 const go = (hash) => { if (location.hash === hash) route(); else location.hash = hash; };
 const refreshSettings = async () => { state.settings = await db.getSettings(); };
 const objectUrls = [];
-const APP_VERSION = 35; // 每次上线跟 sw.js 的 VERSION 一起加 1
+const APP_VERSION = 37; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 // ═════════ 路由 ═════════
 // [网址规则, 页面函数, 只读模式下是否禁止]
@@ -94,6 +94,8 @@ function startRouter() {
       const m = e.detail || [];
       toast(m.length === 1 ? `${m[0].boatName} 单号 ${m[0].no} 两部手机都存了，一模一样，已经合成一张` : `${m.length} 张单两部手机都存了，一模一样，已经合成一张`);
     });
+    // 两部手机同时改了同一笔：跟她说一声，首页有按钮去选
+    window.addEventListener('conflicts-new', () => { toast('两部手机同时改了同一张单，两份都留着，首页可以选要哪一份'); if (location.hash === '#/home' || location.hash === '') route(); });
     routerStarted = true;
     if (!readOnly()) receipts.resolveDups().catch(() => {}); // 以前就存了两次、一模一样的单：也合成一张
     sync.startAutoSync();
@@ -558,6 +560,7 @@ async function pageHome(show) {
   const todays = all.filter((r) => r.date === today);
   const monthTotal = all.filter((r) => monthOf(r.date) === monthOf(today)).reduce((s, r) => s + r.totalCents, 0);
   const dupCount = (await receipts.listDupGroups()).length;
+  const confCount = ro ? 0 : (await db.listConflicts()).length;
   const tile = (ic, text, hash) => btn([icon(ic, 'tile-icon'), h('span', null, text)], () => go(hash), 'home-tile');
   show(
     h('header', { class: 'home-head' },
@@ -575,6 +578,7 @@ async function pageHome(show) {
         h('span', { class: 'wx' }, weatherText()))),
     queue.length ? btn([icon('camera'), `还有 ${queue.length} 张照片没核对`, icon('next')], () => go('#/batch'), 'queue-btn') : null,
     dupCount ? btn([icon('receipt'), `有 ${dupCount} 张单存了两次，现在只算一次钱，请选留哪张`, icon('next')], () => go('#/dups'), 'queue-btn') : null,
+    confCount ? btn([icon('alert'), `有 ${confCount} 笔两部手机同时改了，请看一下要哪一份`, icon('next')], () => go('#/conflicts'), 'queue-btn') : null,
     ro ? h('div', { class: 'hint' }, '只读模式：只能看，不能改') : null,
     isRestTime() ? h('div', { class: 'rest-note' }, icon('moon'), '很晚了，不要工作了，早点休息吧') : null,
     h('button', { type: 'button', class: 'summary-card', onclick: () => { state.recBoat = null; state.recMonth = monthOf(today); go('#/records'); } },
@@ -1058,6 +1062,7 @@ function redReason(l) {
   if (!l.checked && receipts.writtenDiffers(l)) return `单上已经写了 RM ${formatRM(l.writtenAmountCents)}，算出来是 RM ${formatRM(lineAmount(l.qtyMilli, l.priceCents))}，请对一下`;
   if (!l.checked && receipts.partsDiffer(l)) return `单上分开写的 ${l.parts.join('+')} = ${formatQty(l.partsMilli)}，数量却是 ${formatQty(l.qtyMilli)}，请点开核对`;
   if (!l.checked && receipts.photoPriceDiffers(l)) return `单上写的单价好像是 RM ${formatRM(l.photoPriceCents)}，现在用的是上次的价 RM ${formatRM(l.priceCents)}，请对一下照片`;
+  if (!l.checked && receipts.nameGuessed(l)) return `单上写的是「${l.rawText}」，猜是「${l.itemName}」，请对一下鱼名和数量（这种常常连数字也看错）`;
   if (!l.checked && receipts.unsure(l)) return `字${l.confidence === 'low' ? '很' : '有点'}不清楚，请对一下照片上的鱼名、数量和单价`;
   return '请点开核对';
 }
@@ -1395,14 +1400,18 @@ async function slipView(rec, { draft = null, copyId = null, onChange = () => {},
     if (idx == null) return h('tr', { class: 'blank' }, h('td', { class: 'n' }, String(no)), h('td'), h('td'), h('td'), h('td', { class: 'amt' }));
     const l = rec.lines[idx];
     const state0 = draft ? receipts.lineState(l) : '';
+    const warn = draft ? receipts.warnCells(l) : new Set(); // 要特别对一下的那一格加框
+    const w = (cls, k) => (warn.has(k) ? cls + ' warn' : cls);
     const done = copied.has(l.lineId);
+    // 单上写的价钱跟现在用的不一样：价目格子下面小字写出单上的价
+    const photoP = draft && !l.checked && receipts.photoPriceDiffers(l) ? h('span', { class: 'was' }, `单上 ${formatRM(l.photoPriceCents)}`) : null;
     return h('tr', { class: [state0, done ? 'copied' : ''].join(' ').trim() },
       h('td', { class: 'n' }, done ? icon('check') : String(no)),
-      cell('name', [l.parts?.length ? h('span', { class: 'parts' }, l.parts.join('-')) : null, h('span', { class: 'fish' }, l.itemId ? l.itemName : (l.rawText || '没认出'))],
+      cell(w('name', 'name'), [l.parts?.length ? h('span', { class: 'parts' }, l.parts.join('-')) : null, h('span', { class: 'fish' }, l.itemId ? l.itemName : (l.rawText || '没认出'))],
         editOrAsk(draft && tapName(idx)), '改鱼名'),
-      cell('num', l.qtyMilli ? formatQty(l.qtyMilli) : '？', editOrAsk(draft && tapNum(idx, 'qty')), '改数量'),
-      cell('num', l.priceCents ? formatRM(l.priceCents) : '？', editOrAsk(draft && tapNum(idx, 'price')), '改价目'),
-      cell('num amt', l.qtyMilli && l.priceCents ? formatRM(lineAmount(l.qtyMilli, l.priceCents)) : '', tapAmt(l), '抄好了'));
+      cell(w('num', 'qty'), l.qtyMilli ? formatQty(l.qtyMilli) : '？', editOrAsk(draft && tapNum(idx, 'qty')), '改数量'),
+      cell(w('num', 'price'), l.priceCents ? [formatRM(l.priceCents), photoP] : '？', editOrAsk(draft && tapNum(idx, 'price')), '改价目'),
+      cell(w('num amt', 'amt'), l.qtyMilli && l.priceCents ? formatRM(lineAmount(l.qtyMilli, l.priceCents)) : '', tapAmt(l), '抄好了'));
   });
 
   // 表头：船、单号、日期（编辑时点了能改）
@@ -1783,6 +1792,7 @@ async function pageReceipt(show, id) {
   const edit = () => editReceipt(r);
   const group = r.deleted ? null : (await receipts.listDupGroups()).find((g) => g.others.some((x) => x.id === r.id));
   const keeper = r.deleted && r.dupOf ? await receipts.getReceipt(r.dupOf) : null;
+  const clash = readOnly() ? null : (await receipts.pendingReceiptConflicts()).find((c) => c.rowId === r.id);
 
   const del = async () => {
     const ok = await confirmDialog({ title: '删除这张单？', text: `${r.boatName}　单号 ${r.no || '（没填）'}　RM ${formatRM(r.totalCents)}`, ok: '删除', danger: true });
@@ -1805,6 +1815,9 @@ async function pageReceipt(show, id) {
         h('b', null, `这艘船还有一张单号 ${group.keep.no} 的单（RM ${formatRM(group.keep.totalCents)}），多半是同一张单存了两次。`),
         h('div', null, '这张现在先不算钱，请选留哪张。'),
         btn('去选留哪张', () => go('#/dups'), 'plain')) : null,
+      clash ? h('div', { class: 'hint red stack' },
+        h('b', null, '两部手机同时改了这张单，另一份也留着。'),
+        btn('去看要哪一份', () => go('#/conflicts'), 'plain')) : null,
       r.editedAt ? h('div', { class: 'hint' }, `这张单在 ${formatDateTime(r.editedAt)} 改过${r.savedBy ? `（${r.savedBy}）` : ''}`) : null,
       await slipViewLive(r), photoEl,
       historyBox(r),
@@ -2411,7 +2424,7 @@ async function pageSettings(show) {
 const FEEDBACK_TAGS = ['字太小', '看不懂', '算错钱', '拍照认不出', '太慢', '按错了', '其他']; // 跟 worker.js 的一样
 const PAGE_NAMES = [['#/home', '主页'], ['#/new', '开新单'], ['#/batch', '拍很多张'], ['#/edit', '开单页'], ['#/confirm', '核对页'],
   ['#/records', '看记录'], ['#/receipt', '单据'], ['#/trash', '回收站'], ['#/boats', '渔船管理'], ['#/boat', '渔船'],
-  ['#/item', '鱼名'], ['#/monthly', '月结'], ['#/settings', '设定'], ['#/conflicts', '需要检查的资料'], ['#/dups', '存了两次的单']];
+  ['#/item', '鱼名'], ['#/monthly', '月结'], ['#/settings', '设定'], ['#/conflicts', '两部手机同时改的'], ['#/dups', '存了两次的单']];
 const pageName = (hash) => PAGE_NAMES.find(([p]) => hash === p || hash.startsWith(p + '/'))?.[1] || '主页';
 
 const whoAmI = () => { const s = state.settings || {}; return String(s.name || s.loginName || s.email || '').slice(0, 40); };
@@ -2557,13 +2570,18 @@ async function pageFeedback(show) {
 
 // ═════════ 同步冲突 ═════════
 // 两台手机改了同一笔：先传上去的已经在用，另一份存在这里，让人看过再决定。没选的那份不删
+// 单据：两边改的不是同一格（例如一部改数量、一部改单价）就可以「两边都要」，合成一份
 async function pageConflicts(show) {
   const list = await db.listConflicts();
+  const fmt = { date: (d) => formatDateCN(d), qty: formatQty, rm: formatRM };
   const describe = async (store, row) => {
     if (!row) return h('p', null, '（已经没有了）');
-    if (store === 'receipts') return slipView(row);
+    if (store === 'receipts') return row.deleted ? h('p', { class: 'big-text' }, '（这份是删掉的）') : slipView(row);
     return h('p', { class: 'big-text' }, `${row.name ?? ''}${row.deleted ? '（已删除）' : ''}${row.active === 0 ? '（已停用）' : ''}`);
   };
+  const who = (row, fallback) => row?.savedBy || fallback;
+  // 这一份比改之前改了什么（白话）
+  const changed = (base, row) => (base && row && !row.deleted ? receipts.describeChange(base, receipts.snapshot(row), fmt).filter((x) => !x.startsWith('总数')) : []);
   const resolve = async (c, useLocal) => {
     await db.tx([...db.SYNC_STORES, 'conflicts'], 'readwrite', async (t) => {
       if (useLocal) {
@@ -2578,18 +2596,53 @@ async function pageConflicts(show) {
     toast('好了');
     route();
   };
+  const merge = async (c) => {
+    try {
+      await receipts.applyMerge(c.id, deviceLabel());
+      sync.kick();
+      toast('两边改的都留下了', 'ok');
+      route();
+    } catch (e) { showError(e); }
+  };
   const cards = [];
   for (const c of list) {
     const cur = await db.dbGet(c.store, c.rowId);
+    if (c.store !== 'receipts') {
+      cards.push(h('section', { class: 'card stack' },
+        h('h2', { class: 'sec' }, { boats: '渔船', items: '鱼名', photos: '照片' }[c.store] || ''),
+        h('div', { class: 'hint' }, '上面这份：现在在用的'), await describe(c.store, cur),
+        h('div', { class: 'hint' }, '下面这份：被盖掉的（另一台手机或改之前的）'), await describe(c.store, c.local),
+        h('div', { class: 'row2' }, btn('用上面这份', () => resolve(c, false), 'primary'), btn('用下面这份', () => resolve(c, true), 'plain'))));
+      continue;
+    }
+    const m = receipts.mergeEdits(cur, c.local);
+    const ok = !m.clash.length;
+    const nameA = who(cur, '现在在用的');
+    const nameB = who(c.local, '另一部手机');
+    const sameName = nameA === nameB;
+    const labA = sameName ? '上面这份（现在在用的）' : `上面这份：${nameA}改的（现在在用的）`;
+    const labB = sameName ? '下面这份（被盖掉的）' : `下面这份：${nameB}改的（被盖掉的）`;
+    const chA = changed(m.base, cur);
+    const chB = changed(m.base, c.local);
+    const r0 = cur || c.local;
+    const merged = ok ? { ...cur, lines: m.lines, no: m.no, date: m.date } : null;
     cards.push(h('section', { class: 'card stack' },
-      h('h2', { class: 'sec' }, { receipts: '单据', boats: '渔船', items: '鱼名', photos: '照片' }[c.store] || ''),
-      h('div', { class: 'hint' }, '上面这份：现在在用的'), await describe(c.store, cur),
-      h('div', { class: 'hint' }, '下面这份：被盖掉的（另一台手机或改之前的）'), await describe(c.store, c.local),
-      h('div', { class: 'row2' }, btn('用上面这份', () => resolve(c, false), 'primary'), btn('用下面这份', () => resolve(c, true), 'plain'))));
+      h('h2', { class: 'sec' }, `${r0.boatName}　单号 ${r0.no || '（没填）'}`),
+      ok ? h('div', { class: 'hint stack' },
+        h('b', null, '两部手机改的地方不一样，可以两边都要：'),
+        ...chA.map((x) => h('div', null, `${sameName ? '' : nameA + '：'}${x}`)),
+        ...chB.map((x) => h('div', null, `${sameName ? '' : nameB + '：'}${x}`)),
+        h('div', null, `合起来总数 RM ${formatRM(sumTotal(m.lines))}`))
+        : h('div', { class: 'hint red stack' }, h('b', null, '两部手机改了同一个地方，请对着纸单选一份：'), ...m.clash.map((x) => h('div', null, x))),
+      ok ? btn('两边改的都要（合成一份）', () => merge(c), 'primary big') : null,
+      ok ? h('details', null, h('summary', null, '看合起来的样子'), await slipView(merged)) : null,
+      h('div', { class: 'hint' }, labA), chA.length && !ok ? h('div', { class: 'stack' }, ...chA.map((x) => h('div', null, '改了：' + x))) : null, await describe('receipts', cur),
+      h('div', { class: 'hint' }, labB), chB.length && !ok ? h('div', { class: 'stack' }, ...chB.map((x) => h('div', null, '改了：' + x))) : null, await describe('receipts', c.local),
+      h('div', { class: 'row2' }, btn('只要上面这份', () => resolve(c, false), ok ? 'plain' : 'primary'), btn('只要下面这份', () => resolve(c, true), 'plain'))));
   }
   show(
-    topBar('需要检查的资料', () => go('#/settings')),
-    h('p', { class: 'step' }, '两台手机改了同一笔资料。请看一下，选要留哪一份。'),
+    topBar('两部手机同时改的', () => go('#/home')),
+    h('p', { class: 'step' }, '两台手机改了同一笔资料，两份都留着。请看一下要哪一份。'),
     cards.length ? h('div', { class: 'stack' }, cards) : h('p', { class: 'big-text' }, '都检查好了。'));
 }
 

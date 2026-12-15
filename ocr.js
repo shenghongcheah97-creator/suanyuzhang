@@ -174,6 +174,8 @@ export function validateOcr(data, items) {
     if (item && !byText.has(cleaned) && ((mark && !item.name.startsWith(mark)) || /[①-⑳]/.test(cleaned))) item = null;
     return {
       item,
+      // 单上写的字不是这条鱼的名字或别名，是识别「猜」它最像这条鱼（例如单上「日月」配成「白月」）：标黄请她对一下
+      nameGuess: !!item && !!cleaned && !byText.has(cleaned),
       rawText: raw,
       qtyMilli: numOk(l.qty) ? parseQty(String(l.qty)) : null, // 超过 1 位小数、0、超过 999 都变成空，要她自己填
       priceCents: numOk(l.price) ? parseMoney(String(l.price)) : null, // 超过 2 位小数、超过 999.99 都变成空
@@ -553,6 +555,7 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
     const item = o.item || { id: null, name: o.rawText || '没认出' };
     d.lines.push(receipts.makeLine(item, o.qtyMilli, hist ?? o.priceCents, {
       rawText: o.rawText || null, ocrItemId: o.item?.id ?? null, confidence: o.confidence, checked: false, priceFromPhoto,
+      ...(o.nameGuess ? { nameGuess: 1 } : {}),
       photoPriceCents: o.priceCents, // 单上写的单价：跟以前的价钱不同就标红（可能认错鱼，或价钱变了）
       parts: o.parts || null, partsMilli: o.partsMilli ?? null, // 篮子重量加起来跟数量不一样就标红
       row: o.row ?? null, writtenAmountCents: o.writtenAmountCents ?? null,
