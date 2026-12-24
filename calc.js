@@ -8,6 +8,7 @@ const RULES = {
   qty:   { dp: 1, scale: 3, max: 999000 },    // 数量：最多 1 位小数，上限 999 公斤
   price: { dp: 2, scale: 2, max: 99999 },     // 单价：最多 2 位小数，上限 RM 999.99
   int:   { dp: 0, scale: 0, max: 999999999 }, // 单号：纯数字
+  money: { dp: 2, scale: 2, max: 99999999 },  // 付款、借支、扣款：上限 RM 999,999.99
 };
 
 // 把 "整数.小数" 字符串换算成放大后的整数；格式不对返回 null
@@ -31,6 +32,8 @@ function parseBy(str, rule) {
 export const parseQty = (str) => parseBy(str, RULES.qty);
 // 单价字符串 → 分；不合法返回 null
 export const parseMoney = (str) => parseBy(str, RULES.price);
+// 付款金额字符串 → 分
+export const parsePay = (str) => parseBy(str, RULES.money);
 
 // 大数字键盘按了一个键：返回新的输入字符串（不合法的按键直接忽略）
 // key: '0'~'9'、'.'、'back'（退一格）、'clear'（清空）
@@ -56,7 +59,7 @@ export function refusal(cur, key, kind) {
   if (key === '.') return kind === 'int' ? '这里只能填整数' : '已经有小数点了';
   const dot = cur.indexOf('.');
   if (dot >= 0 && cur.length - dot - 1 >= RULES[kind].dp) return kind === 'qty' ? '公斤只到小数点后 1 位' : '价钱只到小数点后 2 位';
-  return kind === 'qty' ? '一行最多 999 公斤' : kind === 'price' ? '单价最多 999.99' : '号码太长了';
+  return kind === 'qty' ? '一行最多 999 公斤' : kind === 'price' ? '单价最多 999.99' : kind === 'money' ? '最多 999,999.99' : '号码太长了';
 }
 
 // 行金额（分）= 四舍五入(数量千分之一 × 单价分 / 1000)；最大乘积约 1e11，远小于 2^53，安全

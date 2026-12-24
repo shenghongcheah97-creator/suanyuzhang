@@ -184,6 +184,7 @@ export function validateOcr(data, items) {
       partsMilli,
       row: Number.isInteger(l.row) && l.row >= 1 && l.row <= 50 ? l.row : null, // 单上第几行
       writtenAmountCents: cents(l.writtenAmount), // 船家已经写在单上的金额
+      struck: l.struck === true, // 单上整行划掉的
     };
   }).reduce((out, l) => {
     // 只有篮子重量、没鱼名没数量的一行：是上一行写不下接过来的，并进上一行
@@ -438,17 +439,25 @@ function qtyLineAt(bmp, W, H, qtyCol, y, rowH) {
   return false;
 }
 
-// 拍照单：量好照片上的格子（给「照片上写金额」用），顺便用数量格有没有字改正行号
-// raw = Worker 原样的识别结果；d = 草稿（每一行的 row 会被改正，d.grid 存格子位置）
-export async function measureDraft(d, raw) {
-  if (!d.photoId || !raw?.amountCol) return;
-  const p = await db.dbGet('photos', d.photoId);
-  if (!p?.data) return;
+// 拍照单：量好照片上的格子（给「照片上写金额」、核对时看那一行的照片用）
+// ask = 识别给的栏位 + 每一行在单上第几行：{ amountCol, qtyCol, totalBox, rows }；量不准就回传 null
+export async function measureGrid(photoId, ask) {
+  if (!photoId || !ask?.amountCol) return null;
+  const p = await db.dbGet('photos', photoId);
+  if (!p?.data) return null;
   const blob = new Blob([p.data], { type: p.mime || 'image/jpeg' });
   const founds = [];
-  for (const mode of ['dark', 'faint']) founds.push(await findAmountRows(blob, raw.amountCol, raw.totalBox, raw.qtyCol, mode).catch(() => null));
-  const ok = pickGrid(founds, d.lines.map((l) => l.row));
-  if (ok) d.grid = { v: 2, rows: ok.rows, total: ok.total }; // v 2 = 每一行都对过，才准写在照片上
+  for (const mode of ['dark', 'faint']) {
+    founds.push(await findAmountRows(blob, ask.amountCol, ask.totalBox, ask.qtyCol, mode).catch(() => null));
+    await new Promise((r) => setTimeout(r, 0)); // 让画面先动一下，不要一直卡着
+  }
+  const ok = pickGrid(founds, ask.rows);
+  return ok ? { v: 2, rows: ok.rows, total: ok.total, q: ask.qtyCol?.[0] ?? null } : null; // v 2 = 每一行都对过，才准写在照片上；q = 数量那一栏从左边哪里开始
+}
+export const gridAsk = (d, raw) => (raw?.amountCol ? { amountCol: raw.amountCol, qtyCol: raw.qtyCol || null, totalBox: raw.totalBox || null, rows: d.lines.map((l) => l.row) } : null);
+export async function measureDraft(d, raw) {
+  const grid = await measureGrid(d.photoId, gridAsk(d, raw));
+  if (grid) d.grid = grid;
 }
 
 // 两种找法挑一个能用的：自己的行号要全对；另一种找法看到的有字行数不能比识别的多
@@ -527,8 +536,14 @@ export const removeManyFromQueue = (ids) => {
   const set = new Set(ids);
   return editQueue((q) => q.filter((x) => !set.has(x.photoId)));
 };
-const setQueueItem = (photoId, patch) => editQueue((q) => q.map((x) => (x.photoId === photoId ? { ...x, ...patch } : x)));
-export const retryQueue = (photoId) => setQueueItem(photoId, { status: 'waiting', error: null, tries: 0 });
+export const setQueueItem = (photoId, patch) => editQueue((q) => q.map((x) => (x.photoId === photoId ? { ...x, ...patch } : x)));
+// 核对到一半先去做别张：改过的留在清单那一张上面，下次打开接着做。照片已经不在清单里就回传 false
+export async function parkDraft(d) {
+  if (!d?.photoId || !(await getQueue()).some((x) => x.photoId === d.photoId)) return false;
+  await setQueueItem(d.photoId, { draft: d });
+  return true;
+}
+export const retryQueue = (photoId) => setQueueItem(photoId, { status: 'waiting', error: null, tries: 0, raw: null, draft: null });
 
 // 还不知道是哪艘船：用全部渔船的鱼名（同名合并、别名合起来）去认，核对时选了船再对应
 async function allBoatItems() {
@@ -620,7 +635,7 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
   if (meta.writtenTotalCents != null) d.writtenTotalCents = meta.writtenTotalCents;
   const usual = await receipts.usualQty(boat.id);
   // 别行都写了单价、偏偏这行没写：多半是小计或划掉的行，不能悄悄拿以前的价钱算进去
-  const priced = ocrLines.filter((o) => o.priceCents != null).length;
+  const priced = ocrLines.filter((o) => o.priceCents != null && !o.struck).length;
   for (const o of ocrLines) {
     const hist = o.item ? (await getPriceAsOf(boat.id, o.item.id, d.date))?.priceCents ?? null : null;
     const { priceCents, priceSrc } = receipts.choosePrice(o.priceCents, hist, o.confidence);
@@ -632,6 +647,7 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
       ...(o.priceCents == null && priced * 2 >= ocrLines.length ? { blankPrice: 1 } : {}),
       parts: o.parts || null, partsMilli: o.partsMilli ?? null, // 篮子重量加起来跟数量不一样就标黄
       row: o.row ?? null, writtenAmountCents: o.writtenAmountCents ?? null,
+      ...(o.struck ? { aside: 1, struck: 1 } : {}), // 划掉的行：列出来给她看，不算钱
     }));
   }
   receipts.markSubtotals(d.lines);

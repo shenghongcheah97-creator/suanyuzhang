@@ -68,7 +68,14 @@ CREATE TABLE IF NOT EXISTS logins (
   updated_at INTEGER NOT NULL
 );
 
--- 手机通知：每台手机的推送地址和要收哪几种（prefs JSON：rest 晚上提醒休息、problems 出问题时）
+-- 找回码（忘记密码用；只存 PBKDF2 哈希）。第一次有人拿找回码时 worker.js 也会自己建这张表
+CREATE TABLE IF NOT EXISTS recovery (
+  family_hash TEXT PRIMARY KEY,
+  code TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+-- 手机通知：每台手机的推送地址和要收哪几种（prefs JSON：rest 晚上提醒休息、month 每月 1 号提醒结账、problems 出问题时、feedback 有人写意见）
 CREATE TABLE IF NOT EXISTS push_subs (
   endpoint_hash TEXT PRIMARY KEY,
   family_hash TEXT NOT NULL,

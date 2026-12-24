@@ -30,6 +30,8 @@ import { ZipWriter, readZip } from './zip.js';
 import * as ocr from './ocr.js';
 import * as worker from './worker.js';
 import * as sky from './sky.js';
+import * as voice from './voice.js';
+import { pdfOf } from './pics.js';
 const todayStr = calc.todayStr();
 
 const out = document.getElementById('out');
@@ -447,6 +449,12 @@ title('小计：先写总重、下面再分等级写（真单 5022 的写法）'
   const L = (n, q, p, conf = 'high') => ({ itemName: n, qtyMilli: q, photoPriceCents: p, confidence: conf });
   check('写了单价但看不清（5013：15.5 = 8 + 7.5）→ 只问，不自己决定', receipts.findSubtotals([L('目力', 15500, 750, 'medium'), L('目力', 8000, 300), L('目空', 7500, 130)]), [{ i: 0, parts: [1, 2], fix: null, sure: false }]);
   check('没写单价、刚好加得起来但鱼名没关系 → 也只问', receipts.findSubtotals([L('牛尾', 15500, null), L('石仔', 8000, 300), L('三班', 7500, 130)])[0]?.sure, false);
+  // 船家整行划掉的（真单 5012 第 2、3 行）：列出来给她看，不算钱；划掉的数字也不拿来凑小计
+  const struckLines = [{ ...P('A目力', 31.5, 3.1), struck: true }, { ...P('石仔', 5, 2), struck: false }, P('B目力', 76, 2.9)];
+  const sk = await ocr.toDraft(subBoat, null, ocr.validateOcr({ lines: struckLines }, its), { date: '2026-07-25' });
+  check('单上划掉的行 → 不算钱，核对时讲一声，一按就能算回去', [sk.lines.map((l) => l.aside || 0), calc.sumTotal(sk.lines), receipts.lineIssues(sk.lines[0]).map((x) => x.fixes[0].label)], [[1, 0, 0], 1000 + 22040, ['要算进去']]);
+  receipts.patchLine(sk.lines[0], receipts.lineIssues(sk.lines[0])[0].fixes[0].patch);
+  check('说要算 → 算进去，也不再说它划掉了', [calc.sumTotal(sk.lines), sk.lines[0].struck, receipts.lineIssues(sk.lines[0]).some((x) => x.cell === 'row')], [1000 + 22040 + 9765, 0, false]);
   check('平常的单不会乱找小计', receipts.findSubtotals([L('目力', 15500, 750), L('目力', 8000, 300), L('目空', 7500, 130), L('甘文', 3000, null)]), []);
 }
 
@@ -473,6 +481,20 @@ title('结清了的月份不能悄悄变');
   await boats.setMonthSettled(lb.id, '2026-07', true, { total: 9000, count: 2 });
   check('结清后才从别的手机变多 → 月结看得出差多少', (({ changed, was, total }) => [changed, was, total])(await july()), [true, 9000, 9300]);
   await boats.setMonthSettled(lb.id, '2026-07', false);
+  // 以前（37 版）只有「结清」记号，没记付了多少：改了单要补一笔「结清时付的」，不然整个月变成还欠
+  await save(lb, '2026-05-02', [[li, '10', '3.00']]);
+  await boats.setMonthSettled(lb.id, '2026-05', true);
+  const may = async () => (await receipts.monthTable()).find((x) => x.boat.id === lb.id && x.month === '2026-05');
+  let hit = null;
+  try { await save(lb, '2026-05-03', [[li, '1', '3.00']]); } catch (e) { hit = e.list; }
+  const md = await receipts.newDraft(await boats.getBoat(lb.id), 'manual');
+  md.date = '2026-05-04'; md.lines.push(receipts.makeLine(li, 2000, 300));
+  const mr = await receipts.commit(md, { reopen: true });
+  check('旧的结清月份加了单 → 只欠新加的那张', (({ total, paid, owed, settled }) => [total, paid, owed, settled])(await may()), [3600, 3000, 600, null]);
+  await receipts.setDeletedMany([mr.id], 1, { reopen: true });
+  await boats.relock(hit);
+  check('撤销 → 变回结清，补的那笔付款也收回来', (({ total, settled }) => [total, !!settled])(await may()), [3000, true]);
+  check('　　补的那笔真的没有了', boats.ledgerOf(await boats.getBoat(lb.id), '2026-05').length, 0);
   await boats.deleteBoat(lb.id);
   check('船删掉了，没算完的单还在月结里', [!!(await july()), (await boats.boatsWithSlips()).some((b) => b.id === lb.id), (await boats.listBoats(true)).some((b) => b.id === lb.id)], [true, true, false]);
   const [e1] = Object.keys((await boats.getBoat(lb.id)).ledger);
@@ -556,6 +578,7 @@ title('找单、金额逗号、按不进去的键');
   check('对不上的不出来', ['999', '甘文', '18/11', '目力 12月'].map((q) => receipts.matchReceipt(r, q)), Array(4).fill(false));
   check('钱加逗号', [0, 99999, 100000, -315221, 123456789].map(calc.showRM), ['0.00', '999.99', '1,000.00', '-3,152.21', '1,234,567.89']);
   check('按不进去要讲原因', [calc.refusal('125', '0', 'qty'), calc.refusal('0.2', '5', 'qty'), calc.refusal('3.50', '1', 'price'), calc.refusal('12', '5', 'qty')], ['一行最多 999 公斤', '公斤只到小数点后 1 位', '价钱只到小数点后 2 位', '']);
+  check('付了多少钱：可以很大；写错就不收', ['3152.21', '20000', '1000000', '0', 'abc', '1.234'].map((v) => calc.parsePay(v)), [315221, 2000000, null, null, null, null]);
   check('免费次数用完：下午 4 点前讲今天，之后讲明天', [calc.quotaBack(Date.UTC(2026, 11, 24, 7, 59)).text, calc.quotaBack(Date.UTC(2026, 11, 24, 8, 1)).text], ['今天下午 4 点左右', '明天下午 4 点左右']);
 }
 
@@ -582,6 +605,27 @@ check('日期：还没到的日子算去年（一月看十二月的单）', ocr.
 check('日期：不存在的日子 → 不用', [ocr.slipMeta({ date: '31/2' }, '2026-12-03').date, ocr.slipMeta({ date: '5/13' }, '2026-12-03').date, ocr.slipMeta({ date: 'abc' }).date], [null, null, null]);
 check('单上有写年份 → 用单上的（一月补拍前年的单也对）；年份不合理就不理它', [ocr.slipMeta({ date: '24/9', year: 25 }, '2026-12-03').date, ocr.slipMeta({ date: '24/9', year: 2026 }, '2026-12-03').date, ocr.slipMeta({ date: '24/9', year: 19 }, '2026-12-03').date, ocr.slipMeta({ date: '24/12', year: 26 }, '2026-12-03').date], ['2025-09-24', '2026-09-24', '2026-09-24', '2025-12-24']);
 check('单号只收数字', [ocr.slipMeta({ slipNo: '26388' }).no, ocr.slipMeta({ slipNo: '2a' }).no], ['26388', null]);
+title('用说的：一句话 → 鱼名、公斤、单价');
+{
+  const vi = ['红鸡', '三班', '白月', '目力', '大目力', '甘文', '咕'].map((name) => ({ name, aliases: name === '甘文' ? [{ text: '干文' }] : [] }));
+  const said = [
+    ['红鸡二十四点五公斤八块半', '红鸡', 24500, 850], ['红鸡 24.5公斤 8块5', '红鸡', 24500, 850], ['大目力十公斤三块六毛五', '大目力', 10000, 365],
+    ['干文一百零五公斤 12 块', '甘文', 105000, 1200], ['目力 61加30公斤 十二块半', '目力', 91000, 1250], ['白月十公斤半 四令吉五十仙', '白月', 10500, 450],
+    ['红鸡 24.5 8.5', '红鸡', 24500, 850], ['咕半公斤 RM 8.50', '咕', 500, 850], ['白月 一百五公斤 三块零五', '白月', 150000, 305],
+    ['红鸡两百三十五公斤八十仙', '红鸡', 235000, 80], ['目力八块十公斤', '目力', 10000, 800], ['木利 十公斤 三块', '木利', 10000, 300],
+    ['二十四点五', '', 24500, null], ['八块半', '', null, 850], ['红鸡 12.35 公斤', '红鸡', null, null],
+  ];
+  check('15 句话都听得对（听不懂的留空，不乱猜）', said.map(([t]) => { const r = voice.parseLine(t, vi); return [t, r.name, r.qtyMilli, r.priceCents]; }), said);
+}
+
+title('月结 PDF');
+{
+  const pg = (n) => ({ bytes: new Uint8Array([255, 216, n, n, 255, 217]), w: 1080, h: 1528 });
+  const pdf = new TextDecoder('latin1').decode(await (pdfOf([pg(1), pg(2)])).arrayBuffer());
+  const at = [...pdf.matchAll(/^(\d{10}) 00000 n $/gm)].map((m) => Number(m[1]));
+  check('两页；目录里每一项都指到对的地方', [pdf.startsWith('%PDF-1.4'), /\/Count 2 /.test(pdf), at.every((o, i) => pdf.startsWith(`${i + 1} 0 obj`, o)), at.length, pdf.startsWith('xref', Number(/startxref\n(\d+)/.exec(pdf)[1])), pdf.endsWith('%%EOF\n')], [true, true, true, 8, true, true]);
+}
+
 title('纸单表格、照片上写金额');
 const g15 = () => ({ rows: Array.from({ length: 16 }, (_, i) => [300 + i * 30, 700, 330 + i * 30, 900]), total: null, inked: null });
 let fg = { ...g15(), inked: [2, 5] };
@@ -661,7 +705,7 @@ try {
   const ok = await call(goodBody);
   const okJson = await ok.json();
   check('正常 → 200', ok.status, 200);
-  check('清单外鱼名、负数量、超过 999.99 的单价都改成 null，把握改成 low', okJson.lines[1], { matchedItemName: null, rawText: '鲨鱼', qty: null, price: null, confidence: 'low', parts: null, row: null, writtenAmount: null });
+  check('清单外鱼名、负数量、超过 999.99 的单价都改成 null，把握改成 low', okJson.lines[1], { matchedItemName: null, rawText: '鲨鱼', qty: null, price: null, confidence: 'low', parts: null, row: null, writtenAmount: null, struck: false });
   check('要求回传单价', SCHEMA_HAS_PRICE(seen.body), true);
   check('key 放在 header，不在网址里', [seen.key, seen.url.includes('test-key')], ['test-key', false]);
   check('提示词带上候选清单和别名', seen.body.systemInstruction.parts[0].text.includes('大蓝成＝圆蓝'), true);
@@ -800,6 +844,13 @@ check('中文用户名可以', worker.normalizeName('妈妈的账'), '妈妈的�
 check('太短、太长、有空格、怪符号 → 不行', ['ab', 'a'.repeat(31), 'ma ma', 'mama<script>', '12345', '', null].map(worker.normalizeName), Array(7).fill(null));
 const pwh = await worker.hashPassword('abc123');
 check('密码存成 PBKDF2 哈希，没有原文', [pwh.startsWith('pbkdf2$50000$'), pwh.includes('abc123')], [true, false]);
+check('单上的年份：26 和 2026 一样；怪的不要', [worker.slipYear(26), worker.slipYear(2026), worker.slipYear(1998), worker.slipYear('26'), worker.slipYear(null)], [2026, 2026, null, null, null]);
+check('每月 1 号早上 9 点提醒结账、晚上 9 点提醒休息、别的时候不吵', await Promise.all(['2027-01-01T01:00:00Z', '2027-01-02T01:00:00Z', '2027-01-01T13:00:00Z', '2027-01-01T05:00:00Z'].map(async (t) => {
+  const asked = [];
+  const stmt = (sql) => ({ bind: (...a) => { asked.push(...a); return stmt(sql); }, all: async () => ({ results: [] }), run: async () => ({}), first: async () => null });
+  await worker.runCron({ DB: { prepare: stmt, batch: async () => [] } }, Date.parse(t));
+  return asked.filter((x) => String(x).startsWith('$.')).join();
+})), ['$.month', '', '$.rest', '']);
 check('同一个密码每次的盐不一样', pwh === (await worker.hashPassword('abc123')), false);
 check('对的密码通过、错的不通过', [await worker.checkPassword('abc123', pwh), await worker.checkPassword('abc124', pwh), await worker.checkPassword('abc123', 'garbage')], [true, false, false]);
 

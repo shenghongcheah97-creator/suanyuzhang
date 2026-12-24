@@ -2,11 +2,12 @@
 // sw.js —— 离线：第一次联网打开时把全部文件存进手机，之后没网也能用
 // 每次部署新版本，请把 VERSION 加 1，手机下次打开就会换新文件
 
-const VERSION = 37;
+const VERSION = 38;
 const CACHE = 'suanyuzhang-v' + VERSION;
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'ui.js', 'receipts.js', 'calc.js', 'db.js', 'boats.js',
   'prices.js', 'zip.js', 'ocr.js', 'sync.js', 'manifest.json',
+  'common.js', 'photos.js', 'slip.js', 'pages.js', 'month.js', 'boatpages.js', 'settings.js', 'login.js', 'weather.js', 'pics.js', 'voice.js',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png',
   'sky.js', 'sky-night.svg', 'boat-day.svg', 'boat-night.svg', 'badge-96.png', 'bird.svg', 'cloud.svg', 'rain.svg', 'bolt.svg',
 ];
@@ -47,10 +48,20 @@ self.addEventListener('notificationclick', (e) => {
 // 本机开发（localhost）先用网络，方便改代码马上看到；正式网址先用缓存，没网也秒开
 const DEV = ['localhost', '127.0.0.1'].includes(self.location.hostname);
 
+// 在 WhatsApp、相册按「分享 → 算鱼账」：照片先放进缓存，再打开 App 拿出来排队（photos.js 的 pageShared）
+async function takeShared(req) {
+  try {
+    const files = (await req.formData()).getAll('photos'), box = await caches.open('shared-photos');
+    await Promise.all(files.map((f, i) => box.put(abs(`_shared/${Date.now()}-${i}`), new Response(f, { headers: { 'content-type': f.type || 'image/jpeg' } }))));
+  } catch { /* 打开以后会说没有收到 */ }
+  return Response.redirect(abs('./#/shared'), 303);
+}
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET') return;
   const url = new URL(req.url);
+  if (req.method === 'POST' && url.href === abs('share')) return e.respondWith(takeShared(req));
+  if (req.method !== 'GET') return;
   if (url.origin !== self.location.origin) return; // 云端 Worker 的请求不缓存
   const fromCache = () => caches.match(req, { ignoreSearch: true })
     .then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : undefined));

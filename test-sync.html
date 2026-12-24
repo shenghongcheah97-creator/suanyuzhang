@@ -149,7 +149,7 @@ try {
   check('B 的单据挂着这张照片', (await receipts.getReceipt(r1.id)).photoId, 'photo-sync-1');
   check('照片张数：本机 1 / 云端 1', await db.countPhotos(), { local: 1, cloud: 1 });
   // 云端找不到图档的照片：跳过，不挡住后面的照片
-  await db.tx(['photos'], 'readwrite', (t) => db.putRaw(t, 'photos', { id: 'ghost-photo', receiptId: null, data: null, cloudFileId: 'nowhere', serverSeq: 999999, syncedAt: Date.now(), deleted: 0, updatedAt: 1, localRevision: 1 }));
+  await db.tx(['photos'], 'readwrite', (t) => db.putRaw(t, 'photos', db.markImg({ id: 'ghost-photo', receiptId: null, data: null, cloudFileId: 'nowhere', serverSeq: 999999, syncedAt: Date.now(), deleted: 0, updatedAt: 1, localRevision: 1 })));
   let ghostErr = null;
   try { await sync.downloadPhotos(5); } catch (e) { ghostErr = e; }
   check('云端没有的照片 → 不报错，记下跳过', [ghostErr, (await db.dbGet('photos', 'ghost-photo')).cloudMissing], [null, 1]);
@@ -242,6 +242,26 @@ try {
   try { await sync.authenticate('password', { name: PHONE, password: 'newpass9' }); } catch (e) { err = e; }
   check('改成用户名后，旧手机号不能登录', err?.code, 'password');
   check('新用户名可以登录同一本账', (await sync.authenticate('password', { name: NEWNAME, password: 'newpass9' })).account, momAccount);
+
+  // 找回码（云端第 2 版才有；旧的云端会回 404，手机上讲「云端还没更新」）
+  const info = await sync.accountInfo();
+  if (info.v >= 2) {
+    check('还没拿过找回码', [info.recovery, (await db.getSettings()).hasRecovery], [false, 0]);
+    const code = await sync.newRecoveryCode();
+    check('找回码是 12 个数字', /^\d{4} \d{4} \d{4}$/.test(code), true);
+    err = null;
+    try { await sync.authenticate('recover', { name: NEWNAME, code: '0000 0000 0000', password: 'newpass9' }); } catch (e) { err = e; }
+    check('找回码不对 → 讲清楚，不能登录', [err?.code, err?.userMessage], ['recovery', '手机号（用户名）或找回码不对']);
+    const back = await sync.authenticate('recover', { name: NEWNAME, code: code.replace(/ /g, ''), password: 'recover9' });
+    check('用找回码换新密码 → 登录同一本账', [back.account, back.loginName], [momAccount, NEWNAME.toLowerCase()]);
+    check('新密码可以登录', (await sync.authenticate('password', { name: NEWNAME, password: 'recover9' })).account, momAccount);
+    check('设定页看得到「有找回码了」', (await sync.accountInfo()).recovery, true);
+    await sync.setLogin(NEWNAME, 'newpass9');
+  } else {
+    err = null;
+    try { await sync.newRecoveryCode(); } catch (e) { err = e; }
+    check('旧的云端没有找回码 → 404', err?.status, 404);
+  }
 
   const codes = [];
   for (let i = 0; i < 11; i++) {

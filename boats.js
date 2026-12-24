@@ -80,6 +80,10 @@ export const setSlipStyle = (id, style) => db.updateRow('boats', id, (b) => {
 
 export const boatMatchesText = (b, text) => !!text && (boatKey(b.code) === boatKey(text) || boatKey(b.name) === boatKey(text));
 
+// 第一张单就写了船号、手机里却只有还没用过的示范船：那艘就是它，改成单上的名字（鱼名表照用）
+export const isUnusedDemo = async (b) => b.note === '示范渔船，可以改名' && !(await db.receiptsOfBoat(b.id)).length;
+export const claimDemo = (id, text) => db.updateRow('boats', id, (b) => { b.name = cleanName(text); b.code = cleanName(text); b.note = ''; });
+
 // 以前的示范渔船带了没意义的船号「A」：清掉，免得挡住拍照认船号
 export async function clearDemoCode() {
   for (const b of await listBoats(true)) if (b.code === 'A' && b.note === '示范渔船，可以改名') await setBoatCode(b.id, '');
@@ -102,6 +106,16 @@ export const setMonthSettled = (boatId, month, settled, sum = null) => db.update
   b.settled = map;
   b.settledInfo = info;
 });
+
+// 撤销时把结清记号原样标回去：list = SettledError 给的那几个月
+export async function relock(list) {
+  for (const x of list) await db.updateRow('boats', x.boatId, (b) => {
+    b.settled = { ...(b.settled || {}), [x.month]: x.at };
+    if (x.info) b.settledInfo = { ...(b.settledInfo || {}), [x.month]: x.info };
+    const auto = b.ledger?.['s' + x.month]; // 改回未结清时自动补的那笔付款，也收回来
+    if (auto) b.ledger = { ...b.ledger, ['s' + x.month]: { ...auto, deleted: 1 } };
+  });
+}
 
 // ───────── 付款、借支、扣款 ─────────
 // 记在渔船的 ledger = { 编号: { month, kind, cents, date, note, at, by, deleted? } }，跟着渔船同步到别的手机。

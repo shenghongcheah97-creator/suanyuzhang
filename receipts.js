@@ -99,8 +99,13 @@ async function lockSettled(t, moves, reopen) {
     const at = k.lastIndexOf('|'), boatId = k.slice(0, at), month = k.slice(at + 1);
     const b = await db.get(t, 'boats', boatId);
     if (!b?.settled?.[month]) continue;
-    hit.push({ boatId, boatName: b.name, month });
+    hit.push({ boatId, boatName: b.name, month, at: b.settled[month], info: b.settledInfo?.[month] || null }); // at、info：撤销时原样标回去
     if (reopen) {
+      // 以前只有「结清」记号、没记付了多少：那时候的总数就是付掉的，先补一笔，不然整个月又变成还欠着
+      const rs = await db.boatReceipts(t, boatId), held = heldDupIds(rs);
+      const total = b.settledInfo?.[month]?.total ?? rs.filter((r) => !r.deleted && !held.has(r.id) && r.date.startsWith(month)).reduce((s, r) => s + r.totalCents, 0);
+      const left = total - ledgerSum(b, month);
+      if (left > 0) b.ledger = { ...(b.ledger || {}), ['s' + month]: { month, kind: 'paid', cents: left, date: todayStr(new Date(b.settled[month])), note: '结清时付的', at: Date.now() } };
       delete b.settled[month];
       if (b.settledInfo) delete b.settledInfo[month];
       await db.putRow(t, 'boats', b);
@@ -247,6 +252,7 @@ export function lineIssues(l, sure = false) {
   const ok = l.ok || {};
   const add = (cell, level, text, fixes = []) => { if (level === 'red' || !(l.checked || ok[cell])) out.push({ cell, level, text, fixes }); };
   if (l.aside) {
+    if (l.struck) add('row', 'strong', `「${l.itemName}」${l.qtyMilli ? formatQty(l.qtyMilli) : ''} 在单上划掉了，没有算进去`, [{ label: '要算进去', patch: { aside: 0, struck: 0 } }]);
     if (l.autoAside) add('row', 'strong', `「${l.itemName}」${l.autoAside}，是小计，没有算进去`, [{ label: '要算进去', patch: { aside: 0, autoAside: null } }]);
     return out;
   }
@@ -356,11 +362,11 @@ export function oddQty(q, usual) {
 export function findSubtotals(lines) {
   const chars = (l) => new Set([...`${l.rawText || ''}${l.itemName || ''}`].filter((c) => /[\u4e00-\u9fff]/.test(c) && !'大中小次仔鱼各什没认出'.includes(c)));
   const kin = (a, b) => { const s = chars(b); return [...chars(a)].some((c) => s.has(c)); }; // 鱼名有同一个字
-  const priced = (l) => l.photoPriceCents != null && l.qtyMilli > 0;
+  const priced = (l) => l.photoPriceCents != null && l.qtyMilli > 0 && !l.aside;
   const out = [];
   lines.forEach((l, i) => {
     const blank = l.photoPriceCents == null;
-    if (!(l.qtyMilli > 0) || (!blank && l.confidence === 'high')) return;
+    if (!(l.qtyMilli > 0) || l.aside || (!blank && l.confidence === 'high')) return;
     let best = null;
     const offer = (x) => { if (!best || x.score > best.score) best = x; };
     for (let a = 0; a < lines.length; a++) {
@@ -612,6 +618,14 @@ export function matchReceipt(r, text) {
   });
 }
 
+// 旧单的价钱疑问：useSlip = 改成单上写的价；不然就记下「现在的没错」，以后不再问
+export async function fixOldPrices(id, useSlip, { by = null, reopen = false } = {}) {
+  if (!useSlip) return db.updateRow('receipts', id, (r) => { for (const l of r.lines) if (oldPriceDoubt(l)) l.checked = true; });
+  const r = await getReceipt(id), d = draftFromReceipt(r);
+  const bad = new Set(r.lines.filter(oldPriceDoubt).map((l) => l.lineId));
+  for (const l of d.lines) if (bad.has(l.lineId)) patchLine(l, { priceCents: l.photoPriceCents, priceSrc: 'slip' });
+  return commit({ ...d, by }, { reopen });
+}
 // 以前的版本会用上次的价钱盖过单上写的（第 38 版改掉）：已经存下来、识别有把握、她没点开核对过的，列出来给她看
 export const priceDoubts = async () => (await live()).list.filter((r) => r.lines.some(oldPriceDoubt));
 export const oldPriceDoubt = (l) => l.confidence === 'high' && !l.checked && l.priceSrc === undefined
@@ -714,7 +728,7 @@ export async function applyMerge(conflictId, by = null) {
   return res;
 }
 
-// 还没处理的「两部手机同时改」的单：首页、单据页提醒用
+// 还没处理的「两部手机同时改」的单：主页、单据页提醒用
 export async function pendingReceiptConflicts() {
   return (await db.listConflicts()).filter((c) => c.store === 'receipts');
 }

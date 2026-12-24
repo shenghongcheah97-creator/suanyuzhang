@@ -10,7 +10,7 @@
 // 时机：打开 App、保存后、App 开着时每 5 分钟、网络恢复、切回 App；不依赖关掉后的背景同步（iPhone 不支持）
 
 import * as db from './db.js';
-import { rebuildAllDerived, rebuildTouched, resolveDups, snapshot } from './receipts.js';
+import { rebuildTouched, resolveDups, snapshot } from './receipts.js';
 import { mergeLedger } from './boats.js';
 import { todayStr } from './calc.js';
 
@@ -39,7 +39,7 @@ function loadGis() {
   if (!gisPromise) {
     gisPromise = new Promise((res, rej) => {
       const s = document.createElement('script');
-      s.src = 'https://accounts.google.com/gsi/client';
+      s.src = 'https://accounts.google.com/gsi/client?hl=zh-CN';
       s.async = true;
       s.onload = () => res();
       s.onerror = () => { gisPromise = null; rej(new SyncError('offline')); };
@@ -56,7 +56,7 @@ export async function renderGoogleButton(el, onCredential) {
   google.accounts.id.renderButton(el, { type: 'standard', theme: 'filled_blue', size: 'large', text: 'signin_with', shape: 'pill', locale: 'zh_CN', width: Math.min(400, el.clientWidth || 320) });
 }
 
-// 向 Worker 换登录凭证，先不存：kind = 'google' {credential} / 'password' {name, password} / 'register' {name, password}
+// 向 Worker 换登录凭证，先不存：kind = 'google' {credential} / 'password' {name, password} / 'register' {name, password} / 'recover' {name, code, password}
 export const authenticate = (kind, body) => callWorker('/auth/' + kind, body, 30000);
 
 // 确认没问题才存进这台手机
@@ -89,8 +89,14 @@ export async function setLogin(name, password) {
 // 这本账现在的手机号/用户名（顺便存起来，没网时设定页也能显示）
 export async function accountInfo() {
   const out = await post('/auth/info', {}, 15000);
-  await db.saveSettings({ loginName: out.loginName, account: out.account });
+  await db.saveSettings({ loginName: out.loginName, account: out.account, cloudV: out.v || 0, hasRecovery: out.recovery ? 1 : 0 }); // cloudV：云端是第几版，太旧就不显示新功能
   return out;
+}
+// 拿一个新的找回码（忘记密码时用；旧的马上作废）。云端只存打乱过的，所以只看得到这一次
+export async function newRecoveryCode() {
+  const { code } = await post('/auth/recovery/new', {}, 20000);
+  await db.saveSettings({ hasRecovery: 1 });
+  return code;
 }
 
 // ───────── 手机通知（Web Push）─────────
@@ -100,8 +106,8 @@ export const pushSupported = () => typeof window !== 'undefined' && 'serviceWork
 const keyBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
 const pushReg = () => navigator.serviceWorker.ready;
 
-// prefs = { rest 晚上提醒休息, problems 出问题时, feedback 有人写意见 }（0/1）；全关 = 这台手机不收通知
-const anyOn = (p) => !!(p && (p.rest || p.problems || p.feedback));
+// prefs = { rest 晚上提醒休息, problems 出问题时, feedback 有人写意见, month 月底还没结清 }（0/1）；全关 = 这台手机不收通知
+const anyOn = (p) => !!(p && (p.rest || p.problems || p.feedback || p.month));
 export async function setNotify(prefs) {
   const reg = await pushReg();
   let sub = await reg.pushManager.getSubscription();

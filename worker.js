@@ -7,7 +7,9 @@
 //   /auth/register 用「手机号或用户名 + 密码」开一本新账
 //   /auth/password 用「手机号或用户名 + 密码」登录
 //   /auth/set-login 已登录的手机给这本账设定（或改）用户名和密码；忘记密码也用这个改
-//   /auth/info   这本账现在的用户名（设定页显示）
+//   /auth/recovery/new 已登录的手机拿一个找回码（12 个数字，抄在纸上；拿了新的，旧的作废）
+//   /auth/recover 忘记密码、又没有登录着的手机：用户名 + 找回码 → 换新密码并登录
+//   /auth/info   这本账现在的用户名、有没有找回码、云端是第几版（设定页显示）
 //   /push/subscribe   这台手机要收通知（存推送地址和要收哪几种）
 //   /push/unsubscribe 这台手机不收通知了
 //   /push/test        发一个测试通知给这台手机
@@ -20,7 +22,7 @@
 //   /admin/logout     这台手机不当管理员了
 //   /admin/feedback/list  管理员：看所有帐号的意见
 //   /admin/feedback/done  管理员：标任何帐号的意见处理好了
-//   定时（每小时一次）：马来西亚晚上 9 点发「该休息了」；有问题超过 1 小时发「出问题了」
+//   定时（每小时一次）：马来西亚晚上 9 点发「该休息了」；每月 1 号早上 9 点发「上个月可以结账了」；有问题超过 1 小时发「出问题了」
 //   /ocr         拍照识别（鱼名、数量、单价）
 //   /sync/pull   拿回版本号比 since 新的资料
 //   /sync/push   上传本机改过的资料（带 baseSeq 做版本比对，先到先赢）
@@ -36,9 +38,9 @@
 //   Gemini key、Apps Script 网址和密钥只放 wrangler secret，代码里没有
 //   只接受白名单网址（ALLOWED_ORIGINS）发来的请求，其他一律 403
 //   同一个 IP 每分钟最多 60 次；登录失败或登录凭证不对连续 5 次，封锁该 IP 15 分钟
-//   同一个用户名密码错 10 次，这个用户名封锁 15 分钟（防很多 IP 一起猜）
+//   同一个用户名密码（或找回码）错 10 次，这个用户名封锁 15 分钟（防很多 IP 一起猜）
 //   管理员口令错 10 次，管理员登录封锁 15 分钟；口令只在 wrangler secret，代码和资料库里都没有
-//   密码用 PBKDF2-SHA256 加盐存，云端没有密码原文
+//   密码、找回码用 PBKDF2-SHA256 加盐存，云端没有原文
 //   通知用 Web Push：内容加密（RFC 8291），只送到 Google / Mozilla / 微软 / 苹果的推送服务，别的地址一律拒绝
 //   每本账每天最多识别 200 次
 //   云端只存登录凭证、IP 的 SHA-256 哈希；不写任何日志
@@ -61,6 +63,8 @@ const MAX_CHANGES = 30;           // 每次上传最多几笔（免费层每个�
 const TABLES = ['boats', 'items', 'receipts', 'photos'];
 const NAME_FAIL_LIMIT = 10;
 const PBKDF2_ITER = 50000;        // 免费版每次请求 CPU 时间很少，5 万次够用（另外有封锁防猜）
+const CODE_ITER = 10000;          // 找回码是机器乱数出的，不怕猜常用字；少算一点，跟换密码合起来才不会超过 CPU 时间
+const API_VERSION = 2;            // 手机看这个决定要不要显示新功能（1 = 没有这个栏位）
 const MAX_SUBS = 10;              // 每本账最多几台手机收通知
 const MAX_PUSH_PER_RUN = 40;      // 每次定时最多发几个通知（免费版每次最多 50 个对外连线）
 // 出问题的种类：多久没好、失败几次才通知；通知过的 24 小时内不再重复
@@ -285,22 +289,56 @@ async function authRegisterRoute(env, body, now) {
   }
 }
 
-async function authPasswordRoute(env, body, now) {
-  const name = normalizeName(body.name);
-  const wrong = [401, { error: 'password', message: '手机号、用户名或密码不对' }];
-  if (!name || typeof body.password !== 'string' || body.password.length > 64) return wrong;
+// 密码、找回码共用：同一个用户名错太多次就先封锁。check() 对了回传 { fam, extra }，不对回传 null
+async function guarded(env, name, now, wrong, check) {
   const key = await sha256('name:' + name);
   const f = await env.DB.prepare("SELECT window_start, count FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key).first();
-  if (f && f.count >= NAME_FAIL_LIMIT && now - f.window_start < BLOCK_MS) return [429, { error: 'blocked', message: '密码错太多次，请 15 分钟后再试' }];
-  const row = await env.DB.prepare('SELECT family_hash, pw FROM logins WHERE name = ?').bind(name).first();
-  if (!row || !(await checkPassword(body.password, row.pw))) {
+  if (f && f.count >= NAME_FAIL_LIMIT && now - f.window_start < BLOCK_MS) return [429, { error: 'blocked', message: '错太多次了，请 15 分钟后再试' }];
+  const ok = await check();
+  if (!ok) {
     await env.DB.prepare(`INSERT INTO rate_limit (ip_hash, kind, window_start, count) VALUES (?1, 'fail', ?2, 1)
       ON CONFLICT (ip_hash, kind) DO UPDATE SET count = CASE WHEN ?2 - window_start > ?3 THEN 1 ELSE count + 1 END, window_start = ?2`)
       .bind(key, now, BLOCK_MS).run();
     return wrong;
   }
-  const extra = f ? [env.DB.prepare("DELETE FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key)] : [];
-  return [200, { ...(await newSession(env, row.family_hash, now, extra)), loginName: name }];
+  const extra = [...ok.extra, ...(f ? [env.DB.prepare("DELETE FROM rate_limit WHERE ip_hash = ? AND kind = 'fail'").bind(key)] : [])];
+  return [200, { ...(await newSession(env, ok.fam, now, extra)), loginName: name }];
+}
+
+async function authPasswordRoute(env, body, now) {
+  const name = normalizeName(body.name);
+  const wrong = [401, { error: 'password', message: '手机号、用户名或密码不对' }];
+  if (!name || typeof body.password !== 'string' || body.password.length > 64) return wrong;
+  return guarded(env, name, now, wrong, async () => {
+    const row = await env.DB.prepare('SELECT family_hash, pw FROM logins WHERE name = ?').bind(name).first();
+    return row && (await checkPassword(body.password, row.pw)) ? { fam: row.family_hash, extra: [] } : null;
+  });
+}
+
+// ───────── 找回码（忘记密码、手机又丢了） ─────────
+// 12 个数字，只在拿的时候显示一次；云端只存打乱过的。用过还能再用，拿新的才作废
+const codeDigits = (v) => (typeof v === 'string' ? v.normalize('NFKC').replace(/\D/g, '') : '');
+const recoveryRow = (env, fam) => env.DB.prepare('SELECT code FROM recovery WHERE family_hash = ?').bind(fam).first().catch(() => null); // 还没有人拿过：表还没开
+
+async function recoveryNewRoute(env, body, fam, now) {
+  if (!(await env.DB.prepare('SELECT 1 FROM logins WHERE family_hash = ?').bind(fam).first())) return [400, { error: 'no_login', message: '先设定手机号和密码，才需要找回码' }];
+  const code = [...crypto.getRandomValues(new Uint32Array(3))].map((n) => String(n % 10000).padStart(4, '0')).join(' ');
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS recovery (family_hash TEXT PRIMARY KEY, code TEXT NOT NULL, created_at INTEGER NOT NULL)').run();
+  await env.DB.prepare('INSERT OR REPLACE INTO recovery (family_hash, code, created_at) VALUES (?, ?, ?)').bind(fam, await hashPassword(codeDigits(code), undefined, CODE_ITER), now).run();
+  return [200, { code }];
+}
+
+async function authRecoverRoute(env, body, now) {
+  const name = normalizeName(body.name), code = codeDigits(body.code);
+  const wrong = [401, { error: 'recovery', message: '手机号（用户名）或找回码不对' }];
+  if (!okPassword(body.password)) return [400, BAD_PW];
+  if (!name || code.length !== 12) return wrong;
+  return guarded(env, name, now, wrong, async () => {
+    const fam = await env.DB.prepare('SELECT family_hash FROM logins WHERE name = ?').bind(name).first('family_hash');
+    const row = fam && (await recoveryRow(env, fam));
+    if (!row || !(await checkPassword(code, row.code))) return null;
+    return { fam, extra: [env.DB.prepare('UPDATE logins SET pw = ?, updated_at = ? WHERE family_hash = ?').bind(await hashPassword(body.password), now, fam)] };
+  });
 }
 
 // 已登录：给这本账设定（或改）用户名和密码。一本账只有一个用户名，设新的，旧的就不能用了
@@ -325,7 +363,7 @@ async function setLoginRoute(env, body, fam, now) {
 
 async function infoRoute(env, body, fam) {
   const name = await env.DB.prepare('SELECT name FROM logins WHERE family_hash = ?').bind(fam).first('name');
-  return [200, { loginName: name || null, account: fam.slice(0, 16) }];
+  return [200, { loginName: name || null, account: fam.slice(0, 16), v: API_VERSION, recovery: !!(await recoveryRow(env, fam)) }];
 }
 
 // 登出同一本账的其他所有手机（这部留着）
@@ -420,7 +458,7 @@ export async function sendPush(env, sub, msg, ttl = 3600) {
   return res.ok;
 }
 
-const PREF_KEYS = ['rest', 'problems', 'feedback'];
+const PREF_KEYS = ['rest', 'month', 'problems', 'feedback'];
 function cleanPrefs(p) {
   const out = {};
   for (const k of PREF_KEYS) out[k] = p && p[k] ? 1 : 0;
@@ -626,14 +664,17 @@ async function adminFeedbackDoneRoute(env, body, fam, now) {
   return res.meta.changes ? [200, { ok: true }] : [404, { error: 'not_found' }];
 }
 
-// ───────── 定时：晚上 9 点提醒休息、出问题通知 ─────────
+// ───────── 定时：晚上 9 点提醒休息、每月 1 号提醒结账、出问题通知 ─────────
 export async function runCron(env, now) {
-  const hourMY = Number(env.TEST_CRON_HOUR ?? new Date(now + 8 * 3600000).getUTCHours()); // TEST_CRON_HOUR 只给本机测试用
+  const my = new Date(now + 8 * 3600000); // 当成 UTC 来看就是马来西亚时间
+  const hourMY = Number(env.TEST_CRON_HOUR ?? my.getUTCHours()); // TEST_CRON_HOUR 只给本机测试用
   const jobs = [];
-  if (hourMY === 21) {
-    const subs = (await env.DB.prepare("SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE json_extract(prefs, '$.rest') = 1").all()).results;
-    for (const s of subs) jobs.push([s, { title: '很晚了，该休息了', body: '今天辛苦了！资料都存好了，明天再算也可以。', tag: 'rest', url: './#/home' }, 3 * 3600]);
-  }
+  const toAll = async (pref, msg, ttl) => {
+    const subs = (await env.DB.prepare('SELECT endpoint_hash, endpoint, p256dh, auth FROM push_subs WHERE json_extract(prefs, ?) = 1').bind('$.' + pref).all()).results;
+    for (const s of subs) jobs.push([s, msg, ttl]);
+  };
+  if (hourMY === 21) await toAll('rest', { title: '很晚了，该休息了', body: '今天辛苦了！资料都存好了，明天再算也可以。', tag: 'rest', url: './#/home' }, 3 * 3600);
+  if (hourMY === 9 && my.getUTCDate() === 1) await toAll('month', { title: '上个月可以结账了', body: '点这里看看哪几艘船还没结清。', tag: 'month', url: './#/monthly' }, 12 * 3600);
   const probs = (await env.DB.prepare(`SELECT family_hash, kind FROM problems
     WHERE count >= 3 AND since <= ?1 AND (notified_at IS NULL OR notified_at <= ?2)`).bind(now - 3600000, now - 86400000).all()).results;
   for (const p of probs) {
@@ -663,11 +704,13 @@ export async function runCron(env, now) {
   return { sent, jobs: jobs.length };
 }
 
-const LOGIN_ROUTES = [authGoogleRoute, authRegisterRoute, authPasswordRoute];
+const LOGIN_ROUTES = [authGoogleRoute, authRegisterRoute, authPasswordRoute, authRecoverRoute];
 const ROUTES = {
   '/auth/google': authGoogleRoute,
   '/auth/register': authRegisterRoute,
   '/auth/password': authPasswordRoute,
+  '/auth/recover': authRecoverRoute,
+  '/auth/recovery/new': recoveryNewRoute,
   '/auth/set-login': setLoginRoute,
   '/auth/info': infoRoute,
   '/auth/logout': logoutRoute,
@@ -852,7 +895,7 @@ async function ocrRoute(env, body, fam, now) {
     return [200, await callGemini(env, input)];
   } catch (e) {
     // Google 免费版每个模型每天有次数（马来西亚下午 3、4 点重新算）；全部用完要讲清楚，不要只说认不出
-    if (e.quota) return [429, { error: 'google_quota', message: '今天的拍照识别次数用完了，请先手动输入。明天下午 4 点左右会恢复。' }];
+    if (e.quota) return [429, { error: 'google_quota', message: `今天的拍照识别次数用完了，请先手动输入。${new Date(now + 8 * 3600000).getUTCHours() < 16 ? '今天' : '明天'}下午 4 点左右会恢复。` }];
     return [502, { error: 'ocr_failed' }];
   }
 }
@@ -1011,6 +1054,7 @@ export function buildPrompt(candidates) {
     'amountCol：「银额 / Amount」那一栏在照片上的左右位置 [xmin, xmax]，用 0 到 1000 表示（照片最左边 0，最右边 1000）。qtyCol：「数量 / Quantity」那一栏的左右位置，同样写法。',
     'totalBox：「总计 / Total」金额那一格在照片上的位置 [ymin, xmin, ymax, xmax]，用 0 到 1000 表示（左上角 0,0，右下角 1000,1000）。',
     '单的上方如果有印好的单号（No. 后面的数字，常常是红色）就填 slipNo；有写日期（例如 17/11、17-11、17/11/26）就填 date，一律写成「日/月」（例如 17/11）。没有就填 null，不要猜。',
+    'year：日期后面有写年份才填（17/11/26 填 26，17/11/2026 填 2026）；没有写就填 null，不要猜。',
     '单的最上面（M/s 那一行或第一行）手写的船名或船号（例如「5000」）照写填 boat；没有就填 null。',
     'row：这一行写在表格的第几行（左边 NO. 那一栏印的数字，中间空着的行也要算）；看不出来填 null。',
     'style：表格的颜色，用 #RRGGBB 写：headerBg 表头的底色，headerText 表头字的颜色，line 格线的颜色。看不出来就填 null。',
@@ -1027,6 +1071,7 @@ export function buildPrompt(candidates) {
     '读数字要特别小心：小数点常常写得很小，也可能写成逗号或短横（0,9 = 0.9；11-1 = 11.1；14.2 不是 142，0.7 不是 7）。',
     '手写的 2 常常写得像「)」或「J」，不是 5；1 和 7、4 和 9、5 和 6、0 和 6 也容易混。',
     '被划掉（有线穿过）的数字和字一律不要用；改正的数字通常写在它旁边（多数在左边），以改正的为准。鱼名和数量之间的其他小字是备注，不要当成鱼名或数量。',
+    'struck：整行（鱼名、数量、单价都一起）被一条线划掉、旁边也没有改正的，照原来的字输出这一行，struck 填 true；其他的行都填 false。',
     '横跨两栏的算式（例如「68 -34」）或写在格子外的数字不要当单价；看不懂就把 confidence 降低。',
     '数量照写的读：写了小数点（或逗号、短横、斜线当小数点，例如 0,9、11-1、7/5）才有小数；没写小数点的就是整数公斤（191 就是 191，65 就是 65，32 就是 32，404 就是 404，300 就是 300），绝对不要自己加小数点、也不要少读一个 0。有 parts 的话，数量应该等于 parts 加起来。',
     '划掉的算式（例如旁边被划掉的「-34」「+34」）表示不用算，直接忽略。',
@@ -1054,6 +1099,7 @@ const SCHEMA = {
       properties: { headerBg: { type: 'STRING', nullable: true }, headerText: { type: 'STRING', nullable: true }, line: { type: 'STRING', nullable: true } },
     },
     date: { type: 'STRING', nullable: true },
+    year: { type: 'INTEGER', nullable: true },
     lines: {
       type: 'ARRAY',
       items: {
@@ -1067,6 +1113,7 @@ const SCHEMA = {
           parts: { type: 'ARRAY', items: { type: 'NUMBER' }, nullable: true },
           row: { type: 'INTEGER', nullable: true },
           writtenAmount: { type: 'NUMBER', nullable: true },
+          struck: { type: 'BOOLEAN', nullable: true },
         },
         required: ['matchedItemName', 'rawText', 'qty', 'price', 'confidence'],
       },
@@ -1134,13 +1181,19 @@ export function slipDate(v) {
   return d >= 1 && d <= 31 && mo >= 1 && mo <= 12 ? `${d}/${mo}` : null;
 }
 
+// 单上写的年份：26、2026 都算 2026；不像年份就 null（手机再看一次合不合理）
+export function slipYear(v) {
+  const y = Number.isInteger(v) && v >= 0 ? (v < 100 ? 2000 + v : v) : 0;
+  return y >= 2020 && y < 2100 ? y : null;
+}
+
 // 整张单：每一行 + 印好的单号 + 写的日期（日/月）
 export function cleanOcr(out, candidates) {
   const str = (v, re) => (typeof v === 'string' && re.test(v.trim()) ? v.trim() : null);
   const hex = (v) => str(v, /^#[0-9a-fA-F]{6}$/);
   const st = out?.style && typeof out.style === 'object' ? { headerBg: hex(out.style.headerBg), headerText: hex(out.style.headerText), line: hex(out.style.line) } : null;
   return {
-    lines: cleanLines(out, candidates), slipNo: str(out?.slipNo, /^\d{1,9}$/), date: slipDate(out?.date), boat: str(out?.boat, /^[^\n]{1,20}$/),
+    lines: cleanLines(out, candidates), slipNo: str(out?.slipNo, /^\d{1,9}$/), date: slipDate(out?.date), year: slipYear(out?.year), boat: str(out?.boat, /^[^\n]{1,20}$/),
     style: st && (st.headerBg || st.headerText || st.line) ? st : null,
     writtenTotal: money(out?.writtenTotal), totalBox: box(out?.totalBox),
     amountCol: span(out?.amountCol), qtyCol: span(out?.qtyCol),
@@ -1164,6 +1217,7 @@ export function cleanLines(out, candidates) {
       parts: Array.isArray(l.parts) && l.parts.length && l.parts.length <= 20 && l.parts.every((x) => num(x, 999) !== null) ? l.parts : null,
       row: Number.isInteger(l.row) && l.row >= 1 && l.row <= 50 ? l.row : null, // 单上第几行（画面照这个排，方便对着抄）
       writtenAmount: money(l.writtenAmount), // 船家已经写的金额：跟算的不一样就标红
+      struck: l.struck === true, // 整行划掉的：手机照样列出来给她看，但不算钱
     };
   });
 }
