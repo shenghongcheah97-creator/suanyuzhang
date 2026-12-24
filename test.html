@@ -358,7 +358,7 @@ pd.dateUnset = false; // 她选了今天
 check('单价按今天的价格带出（毛仔 4.00），没价格的留空', pd.lines.map((l) => l.priceCents), [400, null, null]);
 check('金额：有齐的才算', pd.lines.map((l) => l.amountCents), [800, 0, 0]);
 check('来源是拍照，挂上照片', [pd.source, pd.photoId], ['photo', 'photo-x']);
-check('颜色：白 / 红（没价）/ 红（没认出）', pd.lines.map(receipts.lineState), ['', 'red', 'red']);
+check('颜色：白 / 红（没价）/ 红（没认出）', pd.lines.map((l) => receipts.lineState(l)), ['', 'red', 'red']);
 check('有红行不能保存', receipts.validateDraft(pd).length > 0, true);
 // 她处理：第 2 行填价；第 3 行选成「大蓝成」并填价、核对
 Object.assign(pd.lines[1], { priceCents: 300, amountCents: 300 });
@@ -368,7 +368,7 @@ Object.assign(pd.lines[2], { itemId: oA.id, itemName: oA.name, priceCents: 300, 
 check('淡黄只提醒，不挡保存', receipts.validateDraft(pd), []);
 check('都处理好 → 可以保存', receipts.validateDraft(pd), []);
 await receipts.commit(pd);
-title('照片上的单价（只在没有价钱时用）');
+title('照片上的单价（单上写的就是这次的价钱）');
 const oC = await boats.addItem(ocrBoat.id, '牛尾');
 const pv = ocr.validateOcr({ lines: [
   { matchedItemName: '毛仔', rawText: '毛仔', qty: 1, price: 9.9, confidence: 'high' },
@@ -378,15 +378,15 @@ const pv = ocr.validateOcr({ lines: [
 check('单价解析：9.9 → 990，2.5 → 250，3 位小数 → 空', pv.map((l) => l.priceCents), [990, 250, null]);
 const pd2 = await ocr.toDraft(ocrBoat, null, pv);
 pd2.dateUnset = false; // 她选了今天
-check('有以前的价钱就用以前的（毛仔 4.00，不用照片的 9.90）', pd2.lines[0].priceCents, 400);
-check('没有价钱的鱼用照片上的单价（牛尾 2.50）', pd2.lines[1].priceCents, 250);
-check('照片上的单价不标红，但这条鱼以前没价钱 → 淡黄请她对一下', [pd2.lines[0].priceFromPhoto, pd2.lines[1].priceFromPhoto, receipts.lineState(pd2.lines[1])], [false, true, 'yellow']);
+check('单上写 9.90、以前 4.00 → 用单上的，差太多标黄，一按可以改回 4.00', [pd2.lines[0].priceCents, receipts.lineState(pd2.lines[0]), receipts.lineIssues(pd2.lines[0]).map((x) => [x.cell, x.fixes[0].patch.priceCents])], [990, 'yellow', [['price', 400]]]);
+check('没有价钱的鱼用照片上的单价（牛尾 2.50），只写小字、不标黄', [pd2.lines[1].priceCents, receipts.lineState(pd2.lines[1]), receipts.lineIssues(pd2.lines[1]).map((x) => [x.level, x.text])], [250, '', [['weak', '第一次的价钱']]]);
+check('别行都写了单价、这行没写 → 不能悄悄用以前的，标出来', [pd2.lines[2].blankPrice, receipts.lineState(pd2.lines[2])], [1, 'red']);
 // 第 37 版：鱼名是猜的也标黄、哪一格要对加框；两部手机同时改同一张单可以合起来
 {
   const gi = [{ id: 'g1', name: '白月', aliases: [] }];
   const gv = ocr.validateOcr({ lines: [{ matchedItemName: '白月', rawText: '日月', qty: 11, price: 9, confidence: 'high' }, { matchedItemName: '白月', rawText: '白月', qty: 11, price: 9, confidence: 'high' }] }, gi);
   check('单上「日月」配成白月算猜的；单上就写白月不算', gv.map((l) => l.nameGuess), [true, false]);
-  const gl = receipts.makeLine({ id: 'g1', name: '白月' }, 11000, 900, { rawText: '日月', ocrItemId: 'g1', confidence: 'high', checked: false, nameGuess: 1, photoPriceCents: 1000 });
+  const gl = receipts.makeLine({ id: 'g1', name: '白月' }, 11000, 900, { rawText: '日月', ocrItemId: 'g1', confidence: 'high', checked: false, nameGuess: 1, photoPriceCents: 1000, priceSrc: 'hist', histCents: 900 });
   check('猜的鱼名有把握也黄；鱼名、价目两格加框', [receipts.lineState(gl), [...receipts.warnCells(gl)].sort()], ['yellow', ['name', 'price']]);
   const base = { date: '2026-12-18', no: '1', lines: [], history: [] };
   const L = (n, q, p) => ({ itemId: n, itemName: n, qtyMilli: q, priceCents: p, amountCents: 0 });
@@ -400,16 +400,169 @@ check('照片上的单价不标红，但这条鱼以前没价钱 → 淡黄请�
   check('同一格两边改成不一样：合不起来', receipts.mergeEdits(B, C).clash, ['第 1 行「牛腩」的数量']);
   check('找不到改之前的样子：合不起来', receipts.mergeEdits({ ...A, history: [] }, B).clash.length, 1);
 }
-check('单上的价（9.90）跟以前的（4.00）不一样 → 标淡黄请她对', [pd2.lines[0].photoPriceCents, receipts.lineState(pd2.lines[0])], [990, 'yellow']);
 pd2.lines.splice(2, 1);
 check('可以直接保存', receipts.validateDraft(pd2), []);
 await receipts.commit(pd2);
 check('核对过的照片单价记进价格历史', (await prices.getPriceAsOf(ocrBoat.id, oC.id, todayStr))?.priceCents, 250);
 
+title('单价听谁的、平常几公斤');
+check('单上有写 → 用单上的；看得很不清楚 → 先用以前的；单上没写 → 用以前的；都没有 → 空', [[500, 360, 'high'], [500, 360, 'medium'], [500, 360, 'low'], [500, null, 'low'], [null, 360, 'high'], [null, null, 'high']].map((a) => Object.values(receipts.choosePrice(...a))),
+  [[500, 'slip'], [500, 'slip'], [360, 'hist'], [500, 'slip'], [360, 'hist'], [null, null]]);
+{
+  const it = { id: 'q1', name: '目力' }, U = { n: 5, lo: 76000, hi: 191000 };
+  const ln = (q, p, x = {}) => receipts.makeLine(it, q, p, { rawText: '目力', ocrItemId: 'q1', confidence: 'high', checked: false, photoPriceCents: p, priceSrc: 'slip', histCents: p, usual: U, ...x });
+  const see = (l, sure) => receipts.lineIssues(l, sure).map((i) => [i.cell, i.level, i.fixes[0]?.label || '']);
+  check('都对得上 → 什么都不提', see(ln(115000, 310)), []);
+  check('平常 76～191 公斤，这次 11.5 → 标黄，建议 115', see(ln(11500, 310)), [['qty', 'strong', '改成 115']]);
+  check('只记过 3 次 → 还不知道平常多少，不乱提醒', see(ln(11500, 310, { usual: { ...U, n: 3 } })), []);
+  check('价钱小变 → 只写小字；差过一半 → 标黄', [see(ln(115000, 310, { histCents: 290 })), see(ln(115000, 700, { histCents: 310 }))], [[['price', 'weak', '']], [['price', 'strong', '用 3.10']]]);
+  check('字不太清楚，但价钱跟以前一样、公斤平常 → 不吵；很不清楚 → 要看', [see(ln(115000, 310, { confidence: 'medium' })), see(ln(115000, 310, { confidence: 'low' }))], [[], [['qty', 'strong', '']]]);
+  check('船家写的金额刚好对 → 数字一定读对，不用再问', see(ln(11500, 310, { confidence: 'low', writtenAmountCents: 3565 })), []);
+  check('船家写的金额不对 → 倒推得出 115 就给她一按就改', see(ln(11500, 310, { writtenAmountCents: 35650 }))[0], ['amt', 'strong', '数量改 115']);
+  check('总计对得上 → 整张单都不用再问', see(ln(11500, 700, { histCents: 310 }), true), []);
+  check('她点开核对过 → 不再问', see(ln(11500, 700, { histCents: 310, checked: true })), []);
+  check('她说这一格没错 → 只剩别的格', see(ln(11500, 700, { histCents: 310, ok: { qty: 1 } })), [['price', 'strong', '用 3.10']]);
+}
+
+title('小计：先写总重、下面再分等级写（真单 5022 的写法）');
+{
+  const P = (name, q, p, conf = 'high') => ({ matchedItemName: null, rawText: name, qty: q, price: p, confidence: conf });
+  const raw12 = { lines: [P('目力', 191, null), P('石仔', 5, 2), P('甘文', 20.7, null), P('甘文', 16, 5), P('次甘文', 4.7, 1.5), P('B目力', 76, 2.9), P('A目力', 11.5, 3.1)] };
+  const subBoat = await boats.addBoat('小计船');
+  for (const n of ['目力', '石仔', '甘文', '次甘文', 'B目力', 'A目力']) await boats.addItem(subBoat.id, n);
+  const its = await boats.listItems(subBoat.id);
+  await save(subBoat, '2026-06-01', [[its[0], '10', '3.00'], [its[2], '10', '5.00']]);
+  const sd = await ocr.toDraft(subBoat, null, ocr.validateOcr(raw12, its), { date: '2026-07-24', no: '5022' });
+  check('目力 191 = 76 + 115、甘文 20.7 = 16 + 4.7 → 两行小计都不算', sd.lines.map((l) => l.aside || 0), [1, 0, 1, 0, 0, 0, 0]);
+  check('A目力读成 11.5 → 标黄，建议 115', receipts.lineIssues(sd.lines[6]).filter((x) => x.level === 'strong').map((x) => x.fixes[0].label), ['改成 115']);
+  receipts.patchLine(sd.lines[6], receipts.lineIssues(sd.lines[6]).find((x) => x.level === 'strong').fixes[0].patch);
+  check('总数没有重复算：10 + 80 + 7.05 + 220.40 + 356.50', calc.sumTotal(sd.lines), 67395);
+  const sr = await receipts.commit(sd);
+  check('存下来：算钱的 5 行、不算的 2 行另外放', [sr.lines.length, sr.aside.length, sr.totalCents], [5, 2, 67395]);
+  check('小计那一行不会变成新的价钱', await asOf(its[0], '2026-07-24', subBoat), 300);
+  const se = receipts.draftFromReceipt(await receipts.getReceipt(sr.id));
+  check('再打开来改：不算的行还在', [se.lines.length, se.lines.filter((l) => l.aside).length], [7, 2]);
+  receipts.patchLine(se.lines.find((l) => l.itemName === '甘文' && l.aside), { aside: 0, priceCents: 500 });
+  check('说要算进去 → 总数跟着变', (await receipts.commit(se)).totalCents, 67395 + 10350);
+  const L = (n, q, p, conf = 'high') => ({ itemName: n, qtyMilli: q, photoPriceCents: p, confidence: conf });
+  check('写了单价但看不清（5013：15.5 = 8 + 7.5）→ 只问，不自己决定', receipts.findSubtotals([L('目力', 15500, 750, 'medium'), L('目力', 8000, 300), L('目空', 7500, 130)]), [{ i: 0, parts: [1, 2], fix: null, sure: false }]);
+  check('没写单价、刚好加得起来但鱼名没关系 → 也只问', receipts.findSubtotals([L('牛尾', 15500, null), L('石仔', 8000, 300), L('三班', 7500, 130)])[0]?.sure, false);
+  check('平常的单不会乱找小计', receipts.findSubtotals([L('目力', 15500, 750), L('目力', 8000, 300), L('目空', 7500, 130), L('甘文', 3000, null)]), []);
+}
+
+title('结清了的月份不能悄悄变');
+{
+  const lb = await boats.addBoat('结清船'), li = await boats.addItem(lb.id, '目力');
+  const l1 = await save(lb, '2026-07-02', [[li, '10', '3.00']]);
+  await save(lb, '2026-07-05', [[li, '20', '3.00']]);
+  const july = async () => (await receipts.monthTable()).find((x) => x.boat.id === lb.id && x.month === '2026-07');
+  await boats.addLedger(lb.id, { month: '2026-07', kind: 'advance', cents: 2000, date: '2026-07-10' });
+  check('月结：总数、已付、还欠', (({ count, total, paid, owed }) => [count, total, paid, owed])(await july()), [2, 9000, 2000, 7000]);
+  await boats.addLedger(lb.id, { month: '2026-07', kind: 'paid', cents: 7000, date: '2026-08-01' });
+  await boats.setMonthSettled(lb.id, '2026-07', true, { total: 9000, count: 2 });
+  const no = async (fn) => { try { await fn(); return '没挡'; } catch (e) { return e instanceof receipts.SettledError ? e.list[0].month : e.message; } };
+  check('加单、删单 → 先挡下来问', [await no(() => save(lb, '2026-07-09', [[li, '1', '3.00']])), await no(() => receipts.deleteReceipt(l1.id))], ['2026-07', '2026-07']);
+  const ed = receipts.draftFromReceipt(await receipts.getReceipt(l1.id));
+  ed.lines[0].qtyMilli = 11000;
+  check('改数量 → 挡下来，一笔都没写', [await no(() => receipts.commit(ed)), (await receipts.getReceipt(l1.id)).totalCents, (await july()).total], ['2026-07', 3000, 9000]);
+  const e2 = receipts.draftFromReceipt(await receipts.getReceipt(l1.id));
+  e2.no = '777';
+  check('只改单号，钱没变 → 不挡', (await receipts.commit(e2)).no, '777');
+  await receipts.commit({ ...ed, no: '777' }, { reopen: true });
+  check('她说还是要改 → 改了，月份变回未结清，还欠差额', (({ total, settled, owed }) => [total, settled, owed])(await july()), [9300, null, 300]);
+  await boats.setMonthSettled(lb.id, '2026-07', true, { total: 9000, count: 2 });
+  check('结清后才从别的手机变多 → 月结看得出差多少', (({ changed, was, total }) => [changed, was, total])(await july()), [true, 9000, 9300]);
+  await boats.setMonthSettled(lb.id, '2026-07', false);
+  await boats.deleteBoat(lb.id);
+  check('船删掉了，没算完的单还在月结里', [!!(await july()), (await boats.boatsWithSlips()).some((b) => b.id === lb.id), (await boats.listBoats(true)).some((b) => b.id === lb.id)], [true, true, false]);
+  const [e1] = Object.keys((await boats.getBoat(lb.id)).ledger);
+  await boats.setLedgerDeleted(lb.id, e1, 1);
+  check('删掉一笔付款 → 不再算', (await july()).paid, 7000);
+  check('两部手机各记一笔 → 两笔都留下；一边删掉的以删掉为准', boats.mergeLedger({ a: { cents: 1 }, b: { cents: 2, deleted: 1 } }, { b: { cents: 2 }, c: { cents: 3 } }), { a: { cents: 1 }, b: { cents: 2, deleted: 1 }, c: { cents: 3 } });
+}
+
+title('这张单其实是另一艘船的');
+{
+  const b1 = await boats.addBoat('错船'), b2 = await boats.addBoat('对船');
+  const x1 = await boats.addItem(b1.id, '目力'), y1 = await boats.addItem(b1.id, '甘文');
+  const x2 = await boats.addItem(b2.id, '大眼'); await boats.addAlias(x2.id, '目力');
+  await save(b2, '2026-04-01', [[x2, '1', '2.50']], '1');
+  const w = await save(b1, '2026-04-02', [[x1, '10', '3.00'], [y1, '5', '5.00']], '8');
+  const md = receipts.draftFromReceipt(await receipts.getReceipt(w.id));
+  const miss = await ocr.moveDraft(md, b2);
+  check('换船：照别名找到鱼，没有的列出来', [md.lines.map((l) => l.itemId === x2.id), miss], [[true, false], ['甘文']]);
+  await boats.ensureItems(b2.id, miss);
+  check('加进去以后就全部对上', [await ocr.moveDraft(md, b2), md.lines.every((l) => l.itemId)], [[], true]);
+  await receipts.commit(md);
+  check('旧的船不再算这张单：价钱没了、次数归零', [await asOf(x1, '2026-04-02', b1), (await boats.listItems(b1.id)).map((i) => i.usageCount)], [null, [0, 0]]);
+  check('新的船有了：价钱、次数', [await asOf(x2, '2026-04-02', b2), (await boats.listItems(b2.id)).map((i) => i.usageCount)], [300, [2, 1]]);
+  await save(b1, '2026-04-03', [[x1, '1', '3.00']], '1');
+  const back = receipts.draftFromReceipt((await receipts.listReceipts()).find((r) => r.boatId === b1.id && r.no === '1'));
+  await ocr.moveDraft(back, b2);
+  let msg = '';
+  try { await receipts.commit(back); } catch (e) { msg = e.constructor.name; }
+  check('新的船已经有同一个单号 → 挡下', msg, 'DuplicateNoError');
+}
+
+title('鱼名：抄给别艘、合起来、很像的先问');
+{
+  const c1 = await boats.addBoat('抄船一'), c2 = await boats.addBoat('抄船二');
+  const a1 = await boats.addItem(c1.id, '目空'), a2 = await boats.addItem(c1.id, '目孔'); await boats.addAlias(a2.id, '日孔');
+  await boats.addItem(c2.id, '目空');
+  check('抄鱼名：已经有的不重复', [await boats.copyItems(c1.id, c2.id), (await boats.listItems(c2.id)).map((i) => i.name)], [1, ['目空', '目孔']]);
+  await save(c1, '2026-03-01', [[a1, '1', '1.00']]);
+  const m1 = await save(c1, '2026-03-02', [[a2, '2', '1.30']]);
+  const u = await boats.mergeItems(a2.id, a1.id);
+  check('合起来：旧单、价钱、别名都归到一个', [(await receipts.getReceipt(m1.id)).lines[0].itemName, await asOf(a1, '2026-03-02', c1), (await boats.getItem(a1.id)).aliases.map((x) => x.text), (await boats.listItems(c1.id)).map((i) => i.usageCount)], ['目空', 130, ['目孔', '日孔'], [2]]);
+  await boats.undoMergeItems(u);
+  check('撤销合并：完全还原', [(await receipts.getReceipt(m1.id)).lines[0].itemName, await asOf(a1, '2026-03-02', c1), await asOf(a2, '2026-03-02', c1), (await boats.getItem(a1.id)).aliases], ['目孔', 100, 130, []]);
+  const names = (n) => boats.similarItems([{ name: '大目力', aliases: [], active: 1 }, { name: '蓝成仔', aliases: [], active: 1 }, { name: '毛仔', aliases: [], active: 1 }], n).map((i) => i.name);
+  check('很像的：差一个字、调换；大小等级不同的不算', [names('蓝城仔'), names('仔毛'), names('目力'), names('A目力'), names('利仔')], [['蓝成仔'], ['毛仔'], [], [], []]);
+  await boats.deleteItem(a1.id);
+  check('删掉的鱼名再加一次 → 拿回原来那条（价钱都在）', (await boats.addItem(c1.id, '目空')).id, a1.id);
+  // 多出来的示范船并进真的船
+  const d1 = await boats.addBoat('多出来的船'), d2 = await boats.addBoat('真的船');
+  const f1 = await boats.addItem(d1.id, '目力'), f2 = await boats.addItem(d2.id, '目力');
+  await boats.addItem(d1.id, '没用过的鱼');
+  await save(d1, '2026-02-01', [[f1, '10', '2.00']], '5'); await save(d2, '2026-02-02', [[f2, '10', '3.00']], '6');
+  await boats.setMonthSettled(d2.id, '2026-02', true, { total: 3000, count: 1 });
+  check('合并两艘船：单子搬过去、没用过的鱼不搬、结清的月份多了单就变回未结清', [await boats.mergeBoats(d1.id, d2.id), (await boats.listItems(d2.id)).map((i) => [i.name, i.usageCount]), await asOf(f2, '2026-02-01', d2), (await boats.getBoat(d2.id)).settled, (await boats.listBoats()).some((b) => b.id === d1.id), (await boats.listDeletedBoats()).some((b) => b.id === d1.id)],
+    [1, [['目力', 2]], 200, {}, false, false]);
+}
+
+title('单据留在内存、照片索引');
+{
+  const n0 = (await receipts.listReceipts()).length, v0 = db.receiptsVersion();
+  try { await db.tx(['receipts'], 'readwrite', async (t) => { await db.putRow(t, 'receipts', db.newRow({ id: 'x-mem', boatId: 'b', boatName: '', no: '', date: '2026-01-01', lines: [], totalCents: 0 })); throw new Error('模拟出错'); }); } catch { /* 预期 */ }
+  check('事务撤回 → 内存里的单据不变', [(await receipts.listReceipts()).length, db.receiptsVersion()], [n0, v0]);
+  const inDb = await db.tx(['receipts'], 'readonly', (t) => db.getAll(t, 'receipts'));
+  const key = (rs) => JSON.stringify([...rs].sort((a, b) => (a.id < b.id ? -1 : 1)));
+  check('内存里的跟资料库里的一模一样', key(await db.allReceipts()) === key(inDb), true);
+  const c0 = await db.countPhotos();
+  await db.tx(['photos'], 'readwrite', async (t) => {
+    await db.putRaw(t, 'photos', db.markImg({ id: 'ph-cloud', data: null, cloudFileId: 'f1', syncedAt: 5, serverSeq: 1 }));
+    await db.putRaw(t, 'photos', db.markImg({ id: 'ph-none', data: null, cloudFileId: null, syncedAt: 5, serverSeq: 1 }));
+    await db.putRaw(t, 'photos', db.markImg({ id: 'ph-up', data: new ArrayBuffer(8), cloudFileId: null, syncedAt: 5, serverSeq: 1 }));
+  });
+  const c1 = await db.countPhotos();
+  check('要拿回来的、要传上去的、有几张', [await db.photosToDownload(9), (await db.photosToUpload(9)).includes('ph-up'), (await db.photosToUpload(9)).includes('ph-none'), c1.local - c0.local, c1.cloud - c0.cloud], [['ph-cloud'], true, false, 1, 1]);
+  await db.tx(['photos'], 'readwrite', async (t) => { for (const id of ['ph-cloud', 'ph-none', 'ph-up']) await db.delRaw(t, 'photos', id); });
+}
+
+title('找单、金额逗号、按不进去的键');
+{
+  const r = { no: '26388', boatName: '渔船 A', date: '2026-11-17', totalCents: 315221, lines: [{ itemName: '目力', rawText: 'A目力' }] };
+  check('单号、鱼名、船名、总数、日期都找得到', ['26388', '388', '目力', '渔船', '3152', '3,152.21', '17/11', '11月', '11月17日', '目力 11月'].map((q) => receipts.matchReceipt(r, q)), Array(10).fill(true));
+  check('对不上的不出来', ['999', '甘文', '18/11', '目力 12月'].map((q) => receipts.matchReceipt(r, q)), Array(4).fill(false));
+  check('钱加逗号', [0, 99999, 100000, -315221, 123456789].map(calc.showRM), ['0.00', '999.99', '1,000.00', '-3,152.21', '1,234,567.89']);
+  check('按不进去要讲原因', [calc.refusal('125', '0', 'qty'), calc.refusal('0.2', '5', 'qty'), calc.refusal('3.50', '1', 'price'), calc.refusal('12', '5', 'qty')], ['一行最多 999 公斤', '公斤只到小数点后 1 位', '价钱只到小数点后 2 位', '']);
+  check('免费次数用完：下午 4 点前讲今天，之后讲明天', [calc.quotaBack(Date.UTC(2026, 11, 24, 7, 59)).text, calc.quotaBack(Date.UTC(2026, 11, 24, 8, 1)).text], ['今天下午 4 点左右', '明天下午 4 点左右']);
+}
+
 title('篮子重量、单号日期（第二批真实单据的写法）');
 const gA = await boats.addItem(ocrBoat.id, 'A目力');
 const gItems = await boats.listItems(ocrBoat.id);
-check('鱼名原文清理：篮子重量、(什)、圈字母都拿掉', ['47-60-67-66 A目力', '(什) 来哥', 'Ⓐ目力', '(B) 目力', '50-52-38-A目力'].map(ocr.cleanFishName), ['A目力', '来哥', 'A目力', 'B目力', 'A目力']);
+check('鱼名原文清理：篮子重量、(什)、圈字母都拿掉', ['47-60-67-66 A目力', '(什) 来哥', 'Ⓐ目力', '(B) 目力', '50-52-38-A目力', '午鱼(6只)'].map(ocr.cleanFishName), ['A目力', '来哥', 'A目力', 'B目力', 'A目力', '午鱼']);
 const gl = ocr.validateOcr({ lines: [
   { matchedItemName: null, rawText: 'A目力', qty: 40.4, price: 3, confidence: 'medium', parts: [47, 60, 67, 66] },
   { matchedItemName: null, rawText: '59-53-52', qty: null, price: null, confidence: 'low', parts: null },
@@ -427,6 +580,7 @@ gd.lines[0] = { ...gd.lines[0], qtyMilli: 404000, amountCents: 121200 };
 check('改成 404 → 不再因为篮子标红', receipts.partsDiffer(gd.lines[0]), false);
 check('日期：还没到的日子算去年（一月看十二月的单）', ocr.slipMeta({ date: '30/12' }, '2027-01-05').date, '2026-12-30');
 check('日期：不存在的日子 → 不用', [ocr.slipMeta({ date: '31/2' }, '2026-12-03').date, ocr.slipMeta({ date: '5/13' }, '2026-12-03').date, ocr.slipMeta({ date: 'abc' }).date], [null, null, null]);
+check('单上有写年份 → 用单上的（一月补拍前年的单也对）；年份不合理就不理它', [ocr.slipMeta({ date: '24/9', year: 25 }, '2026-12-03').date, ocr.slipMeta({ date: '24/9', year: 2026 }, '2026-12-03').date, ocr.slipMeta({ date: '24/9', year: 19 }, '2026-12-03').date, ocr.slipMeta({ date: '24/12', year: 26 }, '2026-12-03').date], ['2025-09-24', '2026-09-24', '2026-09-24', '2025-12-24']);
 check('单号只收数字', [ocr.slipMeta({ slipNo: '26388' }).no, ocr.slipMeta({ slipNo: '2a' }).no], ['26388', null]);
 title('纸单表格、照片上写金额');
 const g15 = () => ({ rows: Array.from({ length: 16 }, (_, i) => [300 + i * 30, 700, 330 + i * 30, 900]), total: null, inked: null });

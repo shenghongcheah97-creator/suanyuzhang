@@ -4,6 +4,7 @@
 
 import * as db from './db.js';
 import { heldDupIds } from './calc.js';
+import { rebuildDayPrices } from './prices.js';
 
 export const SEED_ITEMS = [
   '毛仔', '大蓝成', '牛腩', '利仔', '成仔', '什鱼', '三班', '双牙', '目空', '咕',
@@ -28,6 +29,14 @@ export async function listBoats(includeInactive = true) {
 }
 
 export const getBoat = (id) => db.dbGet('boats', id);
+
+// 看记录、月结用：还有单子的船都算，停用的、删掉的也在（钱还没算完，不能跟着船一起不见）；删掉的排后面
+export async function boatsWithSlips() {
+  const has = new Set((await db.allReceipts()).filter((r) => !r.deleted).map((r) => r.boatId));
+  return (await db.dbGetAll('boats')).filter((b) => !b.deleted || has.has(b.id)).sort((a, b) => (a.deleted - b.deleted) || bySort(a, b));
+}
+// 删掉的船（渔船页最下面可以拿回来）；并进别的船的不算
+export const listDeletedBoats = async () => (await db.dbGetAll('boats')).filter((b) => b.deleted && !b.mergedInto).sort((a, b) => b.updatedAt - a.updatedAt);
 
 export async function addBoat(name) {
   name = cleanName(name);
@@ -80,12 +89,48 @@ export const setBoatActive = (id, active) => db.updateRow('boats', id, (b) => { 
 export const deleteBoat = (id) => db.updateRow('boats', id, (b) => { if (b.deleted) return false; b.deleted = 1; });
 export const restoreBoat = (id) => db.updateRow('boats', id, (b) => { if (!b.deleted) return false; b.deleted = 0; });
 // 月结「已结清」标记：存在渔船的 settled = { '2026-12': 时间戳 } 里，自动同步到别的手机
-export const setMonthSettled = (boatId, month, settled) => db.updateRow('boats', boatId, (b) => {
-  const map = { ...(b.settled || {}) };
-  if (settled) map[month] = Date.now();
-  else delete map[month];
+// sum = { total, count }：结清那时候的总数和张数，记在 settledInfo；之后单子有变，月结页看得出来差多少
+export const setMonthSettled = (boatId, month, settled, sum = null) => db.updateRow('boats', boatId, (b) => {
+  const map = { ...(b.settled || {}) }, info = { ...(b.settledInfo || {}) };
+  if (settled) {
+    map[month] = Date.now();
+    if (sum) info[month] = { total: sum.total, count: sum.count };
+  } else {
+    delete map[month];
+    delete info[month];
+  }
   b.settled = map;
+  b.settledInfo = info;
 });
+
+// ───────── 付款、借支、扣款 ─────────
+// 记在渔船的 ledger = { 编号: { month, kind, cents, date, note, at, by, deleted? } }，跟着渔船同步到别的手机。
+// 三种都是「已经给了船家、或不用给的钱」：还欠 = 这个月的鱼钱 − 全部加起来。删掉的只做记号，不真的拿掉
+export const LEDGER_KINDS = { paid: '付款', advance: '借支', deduct: '扣款' };
+export const ledgerOf = (boat, month) => Object.entries(boat?.ledger || {})
+  .filter(([, e]) => e.month === month && !e.deleted).map(([id, e]) => ({ id, ...e }))
+  .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : a.at - b.at));
+export const ledgerSum = (boat, month) => ledgerOf(boat, month).reduce((s, e) => s + e.cents, 0);
+export async function addLedger(boatId, { month, kind, cents, date, note = '', by = null }) {
+  if (!LEDGER_KINDS[kind] || !(cents > 0)) throw new db.UserError('请先填多少钱');
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  await db.updateRow('boats', boatId, (b) => {
+    b.ledger = { ...(b.ledger || {}), [id]: { month, kind, cents, date, at: Date.now(), ...(note ? { note: String(note).trim().slice(0, 30) } : {}), ...(by ? { by } : {}) } };
+    if (JSON.stringify(b).length > 45000) throw new db.UserError('这艘船的付款记录太多，放不下了'); // 云端一笔资料最多 5 万个字
+  });
+  return id;
+}
+export const setLedgerDeleted = (boatId, id, deleted) => db.updateRow('boats', boatId, (b) => {
+  const e = b.ledger?.[id];
+  if (!e || !!e.deleted === !!deleted) return false;
+  b.ledger = { ...b.ledger, [id]: { ...e, deleted: deleted ? 1 : 0 } };
+});
+// 两部手机各记了一笔：两边的都要。删掉的以删掉为准
+export function mergeLedger(a, b) {
+  const out = { ...(a || {}) };
+  for (const [id, e] of Object.entries(b || {})) out[id] = out[id] ? { ...out[id], ...(e.deleted || out[id].deleted ? { deleted: 1 } : {}) } : e;
+  return out;
+}
 
 // 按 ▲▼ 调顺序：交换后整列重新编号 1、2、3…
 async function move(store, rows, id, dir) {
@@ -124,20 +169,152 @@ export const getItem = (id) => db.dbGet('items', id);
 function usedBy(items, text, exceptId) {
   return items.find((i) => !i.deleted && i.id !== exceptId && (i.name === text || i.aliases.some((a) => a.text === text)));
 }
+// 照名字或别名找鱼（名字一样的优先）
+export const findItemByText = (items, text) => (text ? items.find((i) => !i.deleted && i.name === text) || usedBy(items, text) || null : null);
+// 新一条鱼的资料
+const itemRow = (boatId, name, sortOrder, aliases = []) => db.newRow({ id: uuid(), boatId, name, aliases, sortOrder, active: 1 });
+const nextSort = (rows) => Math.max(0, ...rows.filter((r) => !r.deleted).map((r) => r.sortOrder || 0)) + 1;
 
 export async function addItem(boatId, name) {
   name = cleanName(name);
   return db.tx(['items'], 'readwrite', async (t) => {
     const all = await db.getAllByIndex(t, 'items', 'boatId', boatId);
     const dup = usedBy(all, name);
-    if (dup) throw new db.UserError(dup.name === name ? '这艘船已经有这个鱼名了' : `「${name}」已经是「${dup.name}」的另一种写法`);
-    const live = all.filter((i) => !i.deleted);
-    const row = db.newRow({
-      id: uuid(), boatId, name, aliases: [],
-      sortOrder: Math.max(0, ...live.map((i) => i.sortOrder || 0)) + 1, active: 1,
-    });
-    await db.putRow(t, 'items', row);
-    return row;
+    if (dup?.active) throw new db.UserError(dup.name === name ? '这艘船已经有这个鱼名了' : `「${name}」已经是「${dup.name}」的另一种写法`);
+    return addOrRevive(t, boatId, all, name);
+  });
+}
+// 停用了、或删掉了的同一个鱼名：拿回来用（以前的价钱、次数都还在），没有才新开一条
+async function addOrRevive(t, boatId, all, name, aliases = []) {
+  let row = findItemByText(all, name) || all.find((i) => i.deleted && !i.mergedInto && i.name === name);
+  if (row?.active && !row.deleted) return row;
+  if (row) Object.assign(row, { deleted: 0, active: 1 });
+  else { row = itemRow(boatId, name, nextSort(all), aliases); all.push(row); }
+  await db.putRow(t, 'items', row);
+  return row;
+}
+// 把这些鱼名加进这艘船（已经有的、本来就是别名的不会多加）；回传 Map：名字 → 鱼
+export async function ensureItems(boatId, names) {
+  return db.tx(['items'], 'readwrite', async (t) => {
+    const all = await db.getAllByIndex(t, 'items', 'boatId', boatId);
+    const out = new Map();
+    for (const n of names) out.set(n, await addOrRevive(t, boatId, all, cleanName(n)));
+    return out;
+  });
+}
+// 把一艘船的鱼名整份抄给另一艘（连别名）；已经有的跳过。回传加了几个
+export async function copyItems(fromId, toId) {
+  return db.tx(['items'], 'readwrite', async (t) => {
+    const all = await db.getAllByIndex(t, 'items', 'boatId', toId);
+    const src = (await db.getAllByIndex(t, 'items', 'boatId', fromId)).filter((i) => !i.deleted && i.active).sort(bySort);
+    let n = 0;
+    for (const i of src) {
+      if (findItemByText(all, i.name)?.active) continue;
+      await addOrRevive(t, toId, all, i.name, i.aliases.filter((a) => !usedBy(all, a.text)).map((a) => ({ ...a })));
+      n++;
+    }
+    return n;
+  });
+}
+
+// 新鱼名跟已经有的很像（差一个字、字调换了）：多半是同一种打错了，先问她。
+// 只是大小、等级不同的（大目力 / 目力 / A目力）价钱本来就不同，不算像；两个字的名字差一个字是常事，也不算
+export function similarItems(items, name) {
+  const base = (s) => s.replace(/^[A-Z大中小次①-⑳]/, '');
+  const near = (a, b) => {
+    if (a === b || base(a) === base(b)) return false;
+    if ([...a].sort().join('') === [...b].sort().join('')) return true;
+    if (Math.min(a.length, b.length) < 3 || Math.abs(a.length - b.length) > 1) return false;
+    let i = 0, j = 0;
+    while (a[i] && a[i] === b[i]) i++;
+    while (j < Math.min(a.length, b.length) - i && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+    return Math.max(a.length, b.length) - i - j <= 1;
+  };
+  return items.filter((i) => !i.deleted && i.active && [i.name, ...i.aliases.map((a) => a.text)].some((x) => near(x, name)));
+}
+
+// 两个鱼名其实是同一种：旧单、价钱、别名都并到 to，from 收起来。回传的东西给「撤销」用
+const MERGE_STORES = ['items', 'receipts', 'prices', 'itemStats'];
+export async function mergeItems(fromId, toId) {
+  return db.tx(MERGE_STORES, 'readwrite', async (t) => {
+    const from = await db.get(t, 'items', fromId), to = await db.get(t, 'items', toId);
+    if (!from || !to || from.boatId !== to.boatId || fromId === toId) throw new db.UserError('这两个鱼名不能合起来');
+    const undo = { fromId, toId, aliases: to.aliases, lines: [] };
+    const moved = await moveLines(t, from.boatId, (l) => l.itemId === fromId, () => ({ itemId: to.id, itemName: to.name }), undo.lines);
+    const all = (await db.getAllByIndex(t, 'items', 'boatId', from.boatId)).filter((i) => i.id !== fromId);
+    const extra = [{ text: from.name, auto: 0, addedAt: Date.now() }, ...from.aliases].filter((a) => !usedBy(all, a.text));
+    await db.putRow(t, 'items', { ...to, aliases: [...to.aliases, ...extra] });
+    await db.putRow(t, 'items', { ...from, deleted: 1, mergedInto: toId });
+    await rebuildDayPrices(t, from.boatId, moved.flatMap((d) => [[fromId, d], [toId, d]]));
+    await rebuildItemStatsForBoat(t, from.boatId);
+    return undo;
+  });
+}
+export async function undoMergeItems(u) {
+  return db.tx(MERGE_STORES, 'readwrite', async (t) => {
+    const from = await db.get(t, 'items', u.fromId), to = await db.get(t, 'items', u.toId);
+    const mine = new Set(u.lines);
+    const moved = await moveLines(t, from.boatId, (l) => mine.has(l.lineId), () => ({ itemId: from.id, itemName: from.name }));
+    await db.putRow(t, 'items', { ...to, aliases: u.aliases });
+    const { mergedInto, ...rest } = from;
+    await db.putRow(t, 'items', { ...rest, deleted: 0 });
+    await rebuildDayPrices(t, from.boatId, moved.flatMap((d) => [[u.fromId, d], [u.toId, d]]));
+    await rebuildItemStatsForBoat(t, from.boatId);
+  });
+}
+// 一艘船的旧单里，符合条件的行换掉几格（钱不动）；回传动到哪几天
+async function moveLines(t, boatId, hit, patch, log = []) {
+  const days = new Set();
+  for (const r0 of await db.boatReceipts(t, boatId)) {
+    if (![...r0.lines, ...(r0.aside || [])].some(hit)) continue;
+    const r = await db.get(t, 'receipts', r0.id);
+    for (const l of [...r.lines, ...(r.aside || [])]) if (hit(l)) { log.push(l.lineId); Object.assign(l, patch(l)); }
+    await db.putRow(t, 'receipts', r);
+    days.add(r.date);
+  }
+  return [...days];
+}
+
+// 同一艘船开了两次（例如换手机时没网，多出一艘示范船）：单子、鱼名、付款记录全部并过去，多的那艘收起来
+export async function mergeBoats(fromId, toId) {
+  return db.tx(['boats', ...MERGE_STORES], 'readwrite', async (t) => {
+    const from = await db.get(t, 'boats', fromId), to = await db.get(t, 'boats', toId);
+    if (!from || !to || fromId === toId) throw new db.UserError('这两艘船不能合起来');
+    const all = await db.getAllByIndex(t, 'items', 'boatId', toId);
+    const used = new Set((await db.boatReceipts(t, fromId)).flatMap((r) => [...r.lines, ...(r.aside || [])]).map((l) => l.itemId));
+    const map = new Map();
+    for (const i of (await db.getAllByIndex(t, 'items', 'boatId', fromId)).sort(bySort)) {
+      if (!used.has(i.id)) continue; // 没用过的鱼名不搬，免得多出一堆
+      map.set(i.id, await addOrRevive(t, toId, all, i.name, i.aliases.filter((a) => !usedBy(all, a.text)).map((a) => ({ ...a }))));
+    }
+    let n = 0;
+    const pairs = [], months = (rows) => new Set(rows.filter((r) => !r.deleted).map((r) => r.date.slice(0, 7)));
+    const mFrom = months(await db.boatReceipts(t, fromId)), mTo = months(await db.boatReceipts(t, toId));
+    for (const r0 of await db.boatReceipts(t, fromId)) {
+      const r = await db.get(t, 'receipts', r0.id);
+      for (const l of [...r.lines, ...(r.aside || [])]) { const it = map.get(l.itemId); if (it) Object.assign(l, { itemId: it.id, itemName: it.name }); }
+      Object.assign(r, { boatId: toId, boatName: to.name });
+      await db.putRow(t, 'receipts', r);
+      for (const l of r.lines) pairs.push([l.itemId, r.date]);
+      if (!r.deleted) n++;
+    }
+    const oldPrices = await db.getAllByIndex(t, 'prices', 'boatItemDate', IDBKeyRange.bound([fromId], [fromId, '\uffff']));
+    for (const p of oldPrices) await db.delRaw(t, 'prices', p.id);
+    await rebuildDayPrices(t, toId, pairs);
+    // 一个月要两边都结清（或那边那个月根本没有单）才算结清
+    const settled = { ...(to.settled || {}) }, settledInfo = { ...(to.settledInfo || {}) };
+    for (const m of mFrom) {
+      const at = from.settled?.[m], info = from.settledInfo?.[m];
+      if (!at || (mTo.has(m) && !settled[m])) { delete settled[m]; delete settledInfo[m]; continue; }
+      const old = mTo.has(m) ? settledInfo[m] : { total: 0, count: 0 };
+      settled[m] = Math.max(at, settled[m] || 0);
+      if (info && old) settledInfo[m] = { total: info.total + old.total, count: info.count + old.count };
+      else delete settledInfo[m];
+    }
+    await db.putRow(t, 'boats', { ...to, settled, settledInfo, code: to.code || from.code || '', ledger: mergeLedger(to.ledger, from.ledger) });
+    await db.putRow(t, 'boats', { ...from, deleted: 1, mergedInto: toId });
+    await rebuildItemStatsForBoat(t, toId);
+    return n;
   });
 }
 
@@ -206,9 +383,8 @@ export async function learnAlias(t, itemId, text) {
 // ───────── 推算：单号、使用次数 ─────────
 // 下一个单号 = 这艘船全部单据（包括已删除的）里最大的数字单号 + 1 → 删单后不会回退重复
 export async function nextReceiptNo(boatId) {
-  const rs = await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId));
   let max = 0;
-  for (const r of rs) if (/^\d{1,9}$/.test(r.no)) max = Math.max(max, Number(r.no));
+  for (const r of await db.receiptsOfBoat(boatId)) if (/^\d{1,9}$/.test(r.no)) max = Math.max(max, Number(r.no));
   return max + 1;
 }
 
@@ -228,11 +404,15 @@ function countUsage(receipts) {
   return m;
 }
 
-// shortcut: 每次保存都扫一遍这艘船的全部单据，一船一年约一两千张没问题；上万张变慢时改成增量
+// shortcut: 每次保存都扫一遍这艘船的全部单据（在内存里扫，几千张也只要几毫秒）；只写有变的
 export async function rebuildItemStatsForBoat(t, boatId) {
   const items = await db.getAllByIndex(t, 'items', 'boatId', boatId);
-  const stats = countUsage(await db.getAllByIndex(t, 'receipts', 'boatId', boatId));
-  for (const it of items) await db.putRaw(t, 'itemStats', { itemId: it.id, ...(stats.get(it.id) || { usageCount: 0, lastUsedAt: 0 }) });
+  const stats = countUsage(await db.boatReceipts(t, boatId));
+  for (const it of items) {
+    const want = stats.get(it.id) || { usageCount: 0, lastUsedAt: 0 };
+    const cur = await db.get(t, 'itemStats', it.id);
+    if (cur?.usageCount !== want.usageCount || cur?.lastUsedAt !== want.lastUsedAt) await db.putRaw(t, 'itemStats', { itemId: it.id, ...want });
+  }
 }
 
 export async function rebuildAllItemStats(t) {

@@ -49,6 +49,15 @@ export function typeKey(cur, key, kind) {
   const v = scaled(next, rule);
   return v !== null && v <= rule.max ? next : cur;
 }
+// 按了键却没有进去：为什么（白话）。按键被悄悄吃掉，1250 会变成 125 她却不知道
+export function refusal(cur, key, kind) {
+  if (!/^[\d.]$/.test(key) || typeKey(cur, key, kind) !== cur) return '';
+  if (cur === '0' && key === '0') return '';
+  if (key === '.') return kind === 'int' ? '这里只能填整数' : '已经有小数点了';
+  const dot = cur.indexOf('.');
+  if (dot >= 0 && cur.length - dot - 1 >= RULES[kind].dp) return kind === 'qty' ? '公斤只到小数点后 1 位' : '价钱只到小数点后 2 位';
+  return kind === 'qty' ? '一行最多 999 公斤' : kind === 'price' ? '单价最多 999.99' : '号码太长了';
+}
 
 // 行金额（分）= 四舍五入(数量千分之一 × 单价分 / 1000)；最大乘积约 1e11，远小于 2^53，安全
 export const lineAmount = (qtyMilli, priceCents) => Math.round((qtyMilli * priceCents) / 1000);
@@ -61,6 +70,12 @@ export function formatRM(cents) {
   const c = Math.round(cents);
   const a = Math.abs(c);
   return (c < 0 ? '-' : '') + Math.floor(a / 100) + '.' + String(a % 100).padStart(2, '0');
+}
+
+// 给她看的钱：千位加逗号，"3,152.21"（填进输入框的要用 formatRM，不能有逗号）
+export function showRM(cents) {
+  const [whole, dec] = formatRM(cents).split('.');
+  return whole.replace(/\B(?=(\d{3})+$)/g, ',') + '.' + dec;
 }
 
 // 千分之一公斤 → "2.4" / "14"
@@ -99,6 +114,17 @@ export function formatDateCN(s) {
 export function formatMonthCN(ym) {
   const [y, m] = ym.split('-').map(Number);
   return `${y}年${m}月`;
+}
+// "7月"；不是今年会加上年份
+export function monthShortCN(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return (y !== new Date().getFullYear() ? `${y}年` : '') + `${m}月`;
+}
+// 免费识别次数用完：Google 每天太平洋时间半夜重新算 = 马来西亚下午 3～4 点。讲是今天还是明天
+export function quotaBack(now = Date.now()) {
+  const my = new Date(now + 8 * 3600000); // 当成 UTC 来看就是马来西亚时间
+  const today4 = Date.UTC(my.getUTCFullYear(), my.getUTCMonth(), my.getUTCDate(), 8); // 今天下午 4 点
+  return now < today4 ? { at: today4, text: '今天下午 4 点左右' } : { at: today4 + 86400000, text: '明天下午 4 点左右' };
 }
 // ───────── 晚上（白天 / 晚上的背景在 sky.js） ─────────
 // 21:00～4:59 提醒休息

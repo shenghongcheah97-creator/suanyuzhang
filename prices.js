@@ -9,7 +9,7 @@
 //   查价：取 effectiveDate ≤ 单据日期 中最新的一条；之前从没有价格就返回 null（不拿未来价格去猜）
 // prices 是推算表，删除记录用真删除没关系，随时可以从单据重建。
 
-import { tx, req, getAll, getAllByIndex, putRaw, delRaw, clearStore } from './db.js';
+import { tx, req, get, getAll, getAllByIndex, putRaw, delRaw, clearStore, boatReceipts } from './db.js';
 import { todayStr, heldDupIds } from './calc.js';
 
 export const priceId = (boatId, itemId, date) => `${boatId}|${itemId}|${date}`;
@@ -25,9 +25,8 @@ export function getPriceAsOf(boatId, itemId, date, t) {
 }
 
 // 从一批单据里，挑出每条鱼当天「最后保存那张单的最后一行」的单价
-function pickPrices(receipts) {
+function pickPrices(receipts, held = heldDupIds(receipts)) { // held：重复存的单（等她选）不算
   const best = new Map(); // key → { savedAt, id, priceCents, boatId, itemId, date }
-  const held = heldDupIds(receipts); // 重复存的单（等她选）不算
   for (const r of receipts) {
     if (r.deleted || held.has(r.id)) continue;
     const lastPrice = new Map();
@@ -45,12 +44,18 @@ function pickPrices(receipts) {
 
 const priceRow = (b) => ({ id: priceId(b.boatId, b.itemId, b.date), boatId: b.boatId, itemId: b.itemId, effectiveDate: b.date, priceCents: b.priceCents, updatedAt: Date.now() });
 
-// 重算某船某鱼某天的价格（必须在含 receipts、prices 的读写事务里调用）
-export async function rebuildDayPrice(t, boatId, itemId, date) {
-  const rs = await getAllByIndex(t, 'receipts', 'boatDate', [boatId, date]);
-  const b = pickPrices(rs).get(priceId(boatId, itemId, date));
-  if (b) await putRaw(t, 'prices', priceRow(b));
-  else await delRaw(t, 'prices', priceId(boatId, itemId, date));
+// 重算一艘船某几个「鱼 + 日期」的价格（必须在含 receipts、prices 的读写事务里调用）。没变的不写
+// pairs: [[itemId, date], …]
+export async function rebuildDayPrices(t, boatId, pairs) {
+  const rows = await boatReceipts(t, boatId);
+  const held = heldDupIds(rows);
+  const days = new Set(pairs.map(([, date]) => date));
+  const best = pickPrices(rows.filter((r) => days.has(r.date)), held);
+  for (const id of new Set(pairs.map(([itemId, date]) => priceId(boatId, itemId, date)))) {
+    const want = best.get(id), cur = await get(t, 'prices', id);
+    if (want && cur?.priceCents !== want.priceCents) await putRaw(t, 'prices', priceRow(want));
+    else if (!want && cur) await delRaw(t, 'prices', id);
+  }
 }
 
 // 清空后从全部单据重建（导入备份、换手机恢复后用）

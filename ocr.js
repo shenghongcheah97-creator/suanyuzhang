@@ -1,11 +1,11 @@
 // 【Claude（Anthropic）制作 · 算鱼账 第二阶段】
 // ocr.js —— 拍照识别：压缩照片 → 存进本机 → 经 Worker 识别 → 严格校验 → 变成和手动一样的草稿
-// 单价优先按（渔船 + 鱼名 + 单据日期）从价格历史带出；这条鱼从来没有价钱，才用照片上读到的单价，
-// 而且标红（priceFromPhoto），她一定要点开核对才能保存 —— 单价错了最伤
+// 单价用单上写的；单上没写、或看得很不清楚，才用这条鱼以前的（渔船 + 鱼名 + 单据日期）。
+// 跟以前差很多、看不清楚的标黄请她对（规则都在 receipts.js 的 choosePrice、lineIssues）
 // 任何一步失败都丢出错误，由页面转去手动输入；照片已经存好的不会丢
 
 import { isConfigured, post } from './sync.js';
-import { parseQty, parseMoney, todayStr, addDays, isDateStr } from './calc.js';
+import { parseQty, parseMoney, todayStr, addDays, isDateStr, quotaBack } from './calc.js';
 import * as db from './db.js';
 import * as receipts from './receipts.js';
 import * as boats from './boats.js';
@@ -125,11 +125,11 @@ const blobToBase64 = (blob) => new Promise((res, rej) => {
   r.readAsDataURL(blob);
 });
 
-// 图上鱼名的原文 → 用来比对的写法：拿掉篮子重量、「(什)」、空格，Ⓐ / (A) 变成 A
+// 图上鱼名的原文 → 用来比对的写法：拿掉篮子重量、「(什)」、「(6只)」、空格，Ⓐ / (A) 变成 A
 export function cleanFishName(raw) {
   return String(raw ?? '')
     .replace(/^[\d\s\-–—.+]+/, '')
-    .replace(/[（(]\s*什\s*[)）]/g, '')
+    .replace(/[（(]\s*(什|\d+\s*[只條条尾])\s*[)）]/g, '')
     .replace(/[（(]\s*([A-Za-z])\s*[)）]/g, '$1')
     .replace(/[Ⓐ-Ⓩ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x24b6 + 65))
     .replace(/[ⓐ-ⓩ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x24d0 + 65))
@@ -200,7 +200,7 @@ export function validateOcr(data, items) {
   }, []);
 }
 
-// 单上印的单号、写的日期（日/月）→ 草稿用的单号和 YYYY-MM-DD；读不到就是 null
+// 单上印的单号、写的日期（日/月，有写年份就用单上的年份）→ 草稿用的单号和 YYYY-MM-DD；读不到就是 null
 export function slipMeta(data, today = todayStr()) {
   const no = typeof data?.slipNo === 'string' && /^\d{1,9}$/.test(data.slipNo) ? data.slipNo : null;
   const boat = typeof data?.boat === 'string' ? data.boat.replace(/\s+/g, ' ').trim().slice(0, 20) || null : null;
@@ -211,7 +211,10 @@ export function slipMeta(data, today = todayStr()) {
     let y = Number(today.slice(0, 4));
     const make = (yy) => `${yy}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
     const real = (s) => { const t = new Date(s + 'T12:00:00'); return isDateStr(s) && t.getMonth() + 1 === mo && t.getDate() === d; };
-    if (mo >= 1 && mo <= 12 && real(make(y))) {
+    // 单上写的年份（26 = 2026）：五年内、又不是以后的才信，不然当成没写
+    const yr = Number.isInteger(data.year) ? (data.year < 100 ? 2000 + data.year : data.year) : null;
+    if (yr && yr > y - 5 && real(make(yr)) && make(yr) <= addDays(today, 1)) date = make(yr);
+    else if (mo >= 1 && mo <= 12 && real(make(y))) {
       if (make(y) > addDays(today, 1)) y--; // 还没到的日子 = 去年的单（例如一月看十二月的单）
       date = real(make(y)) ? make(y) : null;
     }
@@ -541,12 +544,22 @@ async function allBoatItems() {
 }
 
 // 背景一张张认；同一时间只跑一个
+// 没网、连不上：照片留着排队，不算试过；有网就接着认（App 打开、切回来、网络恢复都会叫 processQueue）
+// 今天的免费次数用完：记住几点恢复，到时候自己接着认
+const PAUSE_KEY = 'ocrPauseUntil';
+export const queuePause = async () => { const t = (await db.getMeta(PAUSE_KEY)) || 0; return t > Date.now() ? t : 0; };
 let queueBusy = false;
-export async function processQueue(onChange) {
+let retryTimer = 0;
+const later = (onChange, ms) => { clearTimeout(retryTimer); retryTimer = setTimeout(() => processQueue(onChange), ms); };
+export async function processQueue(onChange, { force = false } = {}) {
   if (queueBusy || !isConfigured()) return;
   queueBusy = true;
   try {
+    if (force) await db.delMeta(PAUSE_KEY);
+    const pause = await queuePause();
+    if (pause) { later(onChange, Math.min(pause - Date.now() + 60000, 3600000)); return; }
     for (;;) {
+      if (!navigator.onLine) break;
       const next = (await getQueue()).find((x) => x.status === 'waiting');
       if (!next) break;
       await setQueueItem(next.photoId, { status: 'working' });
@@ -558,11 +571,23 @@ export async function processQueue(onChange) {
         if (!raw || !Array.isArray(raw.lines) || !raw.lines.length) throw new Error('认不出');
         await setQueueItem(next.photoId, { status: 'done', raw });
       } catch (e) {
+        if (e.code === 'google_quota' || e.code === 'quota') { // 次数用完：这张和后面的都先排着，不要一张张都失败
+          await db.setMeta(PAUSE_KEY, quotaBack().at);
+          await setQueueItem(next.photoId, { status: 'waiting' });
+          later(onChange, 3600000);
+          onChange?.();
+          break;
+        }
+        if (e.code === 'login' || e instanceof TypeError) { // 连不上（没网、要重新登录）：不算试过
+          await setQueueItem(next.photoId, { status: 'waiting' });
+          later(onChange, 60000);
+          onChange?.();
+          break;
+        }
         const tries = (next.tries || 0) + 1;
-        const busy = !e.userMessage && tries < 3; // 有白话原因的（例如今天次数用完）不再试
+        const busy = !e.userMessage && tries < 3; // 有白话原因的不再试
         await setQueueItem(next.photoId, busy ? { status: 'waiting', tries } : { status: 'failed', error: e.userMessage || null, tries });
-        if (e.code === 'google_quota' || e.code === 'quota') { onChange?.(); break; } // 次数用完：其他的先排着，不要一张张都失败
-        if (busy) await new Promise((r) => setTimeout(r, 15000)); // 等一下再认
+        if (busy) await new Promise((r) => setTimeout(r, tries * 4000)); // 太塞：等一下再认
       }
       onChange?.();
     }
@@ -593,17 +618,40 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
   if (meta.no) { d.no = meta.no; d.noFromPhoto = true; }
   d.slipStyle = meta.style || boat.slipStyle || null;
   if (meta.writtenTotalCents != null) d.writtenTotalCents = meta.writtenTotalCents;
+  const usual = await receipts.usualQty(boat.id);
+  // 别行都写了单价、偏偏这行没写：多半是小计或划掉的行，不能悄悄拿以前的价钱算进去
+  const priced = ocrLines.filter((o) => o.priceCents != null).length;
   for (const o of ocrLines) {
     const hist = o.item ? (await getPriceAsOf(boat.id, o.item.id, d.date))?.priceCents ?? null : null;
-    const priceFromPhoto = hist == null && o.priceCents != null;
+    const { priceCents, priceSrc } = receipts.choosePrice(o.priceCents, hist, o.confidence);
     const item = o.item || { id: null, name: o.rawText || '没认出' };
-    d.lines.push(receipts.makeLine(item, o.qtyMilli, hist ?? o.priceCents, {
-      rawText: o.rawText || null, ocrItemId: o.item?.id ?? null, confidence: o.confidence, checked: false, priceFromPhoto,
+    d.lines.push(receipts.makeLine(item, o.qtyMilli, priceCents, {
+      rawText: o.rawText || null, ocrItemId: o.item?.id ?? null, confidence: o.confidence, checked: false,
       ...(o.nameGuess ? { nameGuess: 1 } : {}),
-      photoPriceCents: o.priceCents, // 单上写的单价：跟以前的价钱不同就标红（可能认错鱼，或价钱变了）
-      parts: o.parts || null, partsMilli: o.partsMilli ?? null, // 篮子重量加起来跟数量不一样就标红
+      photoPriceCents: o.priceCents, priceSrc, histCents: hist, usual: usual.get(o.item?.id) || null,
+      ...(o.priceCents == null && priced * 2 >= ocrLines.length ? { blankPrice: 1 } : {}),
+      parts: o.parts || null, partsMilli: o.partsMilli ?? null, // 篮子重量加起来跟数量不一样就标黄
       row: o.row ?? null, writtenAmountCents: o.writtenAmountCents ?? null,
     }));
   }
+  receipts.markSubtotals(d.lines);
   return d;
+}
+
+// 这张单改成另一艘船：鱼名在新的船里重新找（同名或别名），单价照新的船；单上写的、她自己打的数字不动
+// 回传新的船没有的鱼名（页面问她要不要加进去）
+export async function moveDraft(d, boat) {
+  const items = await boats.listItems(boat.id), usual = await receipts.usualQty(boat.id);
+  const missing = [];
+  d.boatId = boat.id;
+  d.boatName = boat.name;
+  for (const l of d.lines) {
+    const known = l.itemId ? l.itemName : l.wantName || null; // 已经知道是哪种鱼的
+    const item = boats.findItemByText(items, known) || boats.findItemByText(items, l.rawText && cleanFishName(l.rawText));
+    if (!item && known) { missing.push(known); l.wantName = known; } else delete l.wantName;
+    const hist = item ? (await getPriceAsOf(boat.id, item.id, d.date))?.priceCents ?? null : null;
+    if (l.ocrItemId && l.ocrItemId === l.itemId) l.ocrItemId = item?.id ?? null;
+    receipts.relinkLine(l, item || { id: null, name: known || l.rawText }, hist, usual.get(item?.id) || null);
+  }
+  return [...new Set(missing)];
 }

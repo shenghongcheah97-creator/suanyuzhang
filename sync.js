@@ -10,7 +10,8 @@
 // 时机：打开 App、保存后、App 开着时每 5 分钟、网络恢复、切回 App；不依赖关掉后的背景同步（iPhone 不支持）
 
 import * as db from './db.js';
-import { rebuildAllDerived, resolveDups, snapshot } from './receipts.js';
+import { rebuildAllDerived, rebuildTouched, resolveDups, snapshot } from './receipts.js';
+import { mergeLedger } from './boats.js';
 import { todayStr } from './calc.js';
 
 // Google 登录的「OAuth 用户端 ID」（公开的），跟 wrangler.toml 的 GOOGLE_CLIENT_ID 要一样
@@ -336,13 +337,13 @@ async function push() {
         if (res.ok) await db.markSynced(store, res.id, local.localRevision, res.seq, res.serverUpdatedAt);
         else if (res.server) lost.push(res.server);
       }
-      if (lost.length && await applyRows(lost)) await afterNewRows();
+      if (lost.length) await afterNewRows(await applyRows(lost));
     }
   }
 }
 
 // 只上传人写的资料；本机专用的栏位和照片图档不上传
-const LOCAL_FIELDS = ['syncedAt', 'localRevision', 'serverSeq', 'serverUpdatedAt', 'deleted', 'data', 'cloudFileId'];
+const LOCAL_FIELDS = ['syncedAt', 'localRevision', 'serverSeq', 'serverUpdatedAt', 'deleted', 'data', 'cloudFileId', 'noImg'];
 function toWire(store, r) {
   const out = {};
   for (const [k, v] of Object.entries(r)) if (!LOCAL_FIELDS.includes(k) || (k === 'data' && store !== 'photos')) out[k] = v;
@@ -352,12 +353,14 @@ function toWire(store, r) {
 // 下载：从上次的游标继续，分页拉到没有为止
 async function pull(onProgress) {
   let since = (await db.getMeta('syncCursor')) || 0;
-  let derived = false;
+  const touched = { receipts: [], boatIds: new Set() };
   let got = 0;
   for (;;) {
     const out = await post('/sync/pull', { since });
     if (out.rows?.length) {
-      if (await applyRows(out.rows)) derived = true;
+      const x = await applyRows(out.rows);
+      touched.receipts.push(...x.receipts);
+      x.boatIds.forEach((id) => touched.boatIds.add(id));
       got += out.rows.length;
       onProgress?.(got);
     }
@@ -365,21 +368,22 @@ async function pull(onProgress) {
     await db.setMeta('syncCursor', since);
     if (!out.more) break;
   }
-  if (derived) await afterNewRows(); // 价格和使用次数从单据重算
+  await afterNewRows(touched); // 价格和使用次数从单据重算
   return got;
 }
 
 // 别的手机的单进来了：两部手机各存了同一张单的话，一模一样的自动合成一张，不一样的先只算一张等她选
-async function afterNewRows() {
-  const merged = await resolveDups({ rebuild: false });
-  await rebuildAllDerived();
+async function afterNewRows({ receipts, boatIds }) {
+  if (!receipts.length && !boatIds.size) return;
+  const merged = receipts.length ? await resolveDups({ rebuild: false }) : [];
+  await rebuildTouched(receipts, boatIds);
   if (merged.length && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('dups-merged', { detail: merged }));
 }
 
 // 把云端的资料写进本机。本机有改过还没上传的 → 冲突：云端优先，本机那份另存，不丢
-// 回传 true 表示单据或鱼名有变，要重算价格和使用次数
+// 回传动到的单据（改之前、改之后的样子）和鱼名有变的船：只重算这些的价格和使用次数
 async function applyRows(rows) {
-  let derived = false;
+  const touched = { receipts: [], boatIds: new Set() };
   let clashed = false;
   await db.tx([...db.SYNC_STORES, 'conflicts'], 'readwrite', async (t) => {
     for (const r of rows) {
@@ -390,7 +394,11 @@ async function applyRows(rows) {
       // 两部手机改成一模一样（例如两人都把同一个价钱改对）：结果一样，也不算冲突
       const sameEdit = r.tbl === 'receipts' && local && !local.deleted && !r.deleted && Array.isArray(local.lines) && Array.isArray(r.data.lines)
         && JSON.stringify({ ...snapshot(local), at: 0, by: 0 }) === JSON.stringify({ ...snapshot(r.data), at: 0, by: 0 });
-      if (local && local.syncedAt === null && !(local.deleted && r.deleted) && !sameEdit) {
+      // 渔船：只差付款记录的不算冲突，两部手机各记的都留下（钱的记录不能少一笔）
+      const pays = r.tbl === 'boats' && local?.syncedAt === null ? mergeLedger(r.data.ledger, local.ledger) : null;
+      const besides = ({ ledger, updatedAt, ...x }) => JSON.stringify(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1)));
+      const onlyPays = pays && besides(toWire('boats', local)) === besides(r.data);
+      if (local && local.syncedAt === null && !(local.deleted && r.deleted) && !sameEdit && !onlyPays) {
         const { data, ...meta } = local; // 照片图档不放进冲突表
         await db.putRaw(t, 'conflicts', { id: `${r.tbl}|${r.id}|${Date.now()}`, store: r.tbl, rowId: r.id, local: r.tbl === 'photos' ? meta : local, at: Date.now(), resolved: 0 });
         clashed = true;
@@ -399,13 +407,16 @@ async function applyRows(rows) {
       if (r.tbl === 'photos') {
         row.data = local?.data ?? null; // 图档另外下载
         row.cloudFileId = r.cloudFileId ?? local?.cloudFileId ?? null;
+        db.markImg(row);
       }
+      if (pays && JSON.stringify(pays) !== JSON.stringify(r.data.ledger || {})) { row.ledger = pays; row.syncedAt = null; } // 合起来的再传上去
       await db.putRaw(t, r.tbl, row);
-      if (r.tbl === 'receipts' || r.tbl === 'items') derived = true;
+      if (r.tbl === 'receipts') { if (Array.isArray(local?.lines)) touched.receipts.push(local); if (Array.isArray(row.lines)) touched.receipts.push(row); }
+      if (r.tbl === 'items' && row.boatId) touched.boatIds.add(row.boatId);
     }
   });
   if (clashed && typeof window !== 'undefined' && window.dispatchEvent) window.dispatchEvent(new CustomEvent('conflicts-new'));
-  return derived;
+  return touched;
 }
 
 // ───────── 照片 ↔ Google Drive ─────────
@@ -443,7 +454,7 @@ export async function uploadPhotos(max) {
 }
 
 // 本机没有图档、云端有的照片，一张张拿回来（换手机恢复）
-export async function downloadPhotos(max) {
+export async function downloadPhotos(max, onEach) {
   let n = 0;
   for (const id of await db.photosToDownload(max)) {
     let out;
@@ -454,7 +465,7 @@ export async function downloadPhotos(max) {
       // 云端没有这张的图档：记下来跳过，不然后面的照片永远轮不到
       await db.tx(['photos'], 'readwrite', async (t) => {
         const row = await db.get(t, 'photos', id);
-        if (row) { row.cloudMissing = 1; await db.putRaw(t, 'photos', row); }
+        if (row) { row.cloudMissing = 1; await db.putRaw(t, 'photos', db.markImg(row)); }
       });
       continue;
     }
@@ -463,9 +474,10 @@ export async function downloadPhotos(max) {
       const row = await db.get(t, 'photos', id);
       if (row.data) return;
       Object.assign(row, { data, bytes: data.byteLength, mime: 'image/jpeg' });
-      await db.putRaw(t, 'photos', row);
+      await db.putRaw(t, 'photos', db.markImg(row));
     });
     n++;
+    onEach?.();
   }
   return n;
 }
@@ -480,10 +492,7 @@ export async function restore(onStep) {
   let done = 0;
   for (;;) {
     try {
-      const got = await downloadPhotos(5);
-      if (!got) break;
-      done += got;
-      onStep?.('照片', done, total);
+      if (!(await downloadPhotos(200, () => onStep?.('照片', ++done, total)))) break;
     } catch (e) {
       if (e.code !== 'rate') throw e;
       await new Promise((r) => setTimeout(r, 61000)); // 一分钟最多 60 次，等一下再继续

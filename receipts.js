@@ -6,13 +6,16 @@
 //   { draftId, editingId, boatId, boatName, date, no, lines[], source, photoId, startedAt }
 // 单据每一行（全部是快照，鱼名改名或停用都不影响）：
 //   { lineId, itemId, itemName, rawText, ocrItemId, confidence, qtyMilli, priceCents, amountCents }
-//   rawText / ocrItemId / confidence / checked / priceFromPhoto / photoPriceCents 只有拍照单才有：
-//   图上原文、识别配对到的鱼、识别把握、她点开核对过、单价是照片上读的（这条鱼以前没有价钱）、单上写的单价
+//   拍照单才有：rawText 图上原文、ocrItemId 识别配对到的鱼、confidence 识别把握、checked 她点开核对过、
+//   photoPriceCents 单上写的单价、histCents 这条鱼上次的单价、
+//   priceSrc 现在用的单价从哪里来：slip 单上写的 / hist 以前的 / typed 她自己打的
+//   aside = 1：这一行不算钱（船家先写的小计、划掉重写的）。草稿里跟别的行放一起，存成单据时另外放在 aside，
+//   这样总数、价钱、统计、备份检查都只看 lines，不会算错
 
 import * as db from './db.js';
-import { lineAmount, sumTotal, todayStr, isDateStr, normNo, dupGroups, heldDupIds, sameContent } from './calc.js';
-import { rebuildDayPrice, rebuildAllPrices } from './prices.js';
-import { nextReceiptNo, rebuildItemStatsForBoat, rebuildAllItemStats, learnAlias } from './boats.js';
+import { lineAmount, sumTotal, todayStr, isDateStr, normNo, dupGroups, heldDupIds, sameContent, formatQty, formatRM, showRM, priceJump } from './calc.js';
+import { rebuildDayPrices, rebuildAllPrices } from './prices.js';
+import { nextReceiptNo, rebuildItemStatsForBoat, rebuildAllItemStats, learnAlias, boatsWithSlips, ledgerSum } from './boats.js';
 
 const DAY = 86400000;
 export const TRASH_DAYS = 30;
@@ -28,28 +31,83 @@ export async function newDraft(boat, source = 'manual', photoId = null) {
 }
 
 export function draftFromReceipt(r) {
+  const lines = structuredClone([...r.lines, ...(r.aside || [])]);
+  if (r.aside?.length && lines.every((l) => Number.isInteger(l.row))) lines.sort((a, b) => a.row - b.row); // 不算的行放回单上原来的位置
+  for (const l of lines) if (l.confidence) l.checked = true; // 存过 = 她看过了，不再一行行问
   return {
     draftId: r.id, editingId: r.id, baseSeq: r.serverSeq ?? null, boatId: r.boatId, boatName: r.boatName,
-    date: r.date, no: r.no, lines: structuredClone(r.lines), source: r.source, photoId: r.photoId || null, startedAt: Date.now(),
+    date: r.date, no: r.no, lines, source: r.source, photoId: r.photoId || null, startedAt: Date.now(),
     slipStyle: r.slipStyle || null, grid: r.grid || null, writtenTotalCents: r.writtenTotalCents ?? null,
   };
 }
 
+// 这一行多少钱：不算的行、还没填好的都是 0
+export const amountOf = (l) => (!l.aside && l.qtyMilli > 0 && l.priceCents > 0 ? lineAmount(l.qtyMilli, l.priceCents) : 0);
 export function makeLine(item, qtyMilli, priceCents, extra = {}) {
-  return {
+  const l = {
     lineId: crypto.randomUUID(), itemId: item.id, itemName: item.name,
     rawText: null, ocrItemId: null, confidence: null,
-    ...extra,
-    qtyMilli, priceCents, amountCents: qtyMilli && priceCents ? lineAmount(qtyMilli, priceCents) : 0, // 拍照单可能还没填好
+    ...extra, qtyMilli, priceCents,
   };
+  l.amountCents = amountOf(l);
+  return l;
+}
+// 改一行的几格（一按就改的按钮用），金额跟着重算
+export function patchLine(l, patch) {
+  Object.assign(l, patch);
+  l.amountCents = amountOf(l);
+  return l;
+}
+
+// 单价听谁的：单上写的就是这次的价钱，以前的只拿来核对；字真的看不清（low）才先用以前的
+export function choosePrice(slip, hist, conf) {
+  if (slip == null) return { priceCents: hist ?? null, priceSrc: hist == null ? null : 'hist' };
+  return hist != null && conf === 'low' ? { priceCents: hist, priceSrc: 'hist' } : { priceCents: slip, priceSrc: 'slip' };
+}
+// 这一行换成另一种鱼（或换了船）：她自己打的（或不知道哪里来的）单价留着；单上写的、以前带出来的重新照上面的规则挑
+export function relinkLine(l, item, hist = null, usual = null) {
+  Object.assign(l, { itemId: item?.id ?? null, itemName: item?.name || l.rawText || '没认出', histCents: hist, usual });
+  const auto = !(l.priceCents > 0) || l.priceSrc === 'hist' || l.priceSrc === 'slip';
+  return patchLine(l, auto ? choosePrice(l.photoPriceCents ?? null, hist, l.confidence) : {});
 }
 
 // 单号重复：带着已经存在的那张单，开单页可以给她看
 export class DuplicateNoError extends db.UserError {
   constructor(r) {
-    super(`这艘船已经有单号 ${r.no} 的单了（${Number(r.date.slice(5, 7))}月${Number(r.date.slice(8))}日，RM ${(r.totalCents / 100).toFixed(2)}）。同一张单不用再存；如果真的是另一张，请改单号。`);
+    super(`这艘船已经有单号 ${r.no} 的单了（${Number(r.date.slice(5, 7))}月${Number(r.date.slice(8))}日，RM ${showRM(r.totalCents)}）。同一张单不用再存；如果真的是另一张，请改单号。`);
     this.existing = r;
   }
+}
+
+// 那个月已经跟船家结清了，总数却要变：先停下来问她。她说要改（reopen），就在同一个事务里改回「未结清」
+export class SettledError extends db.UserError {
+  constructor(list) { // [{ boatId, boatName, month }]
+    super(`${list.map((x) => `${x.boatName} ${Number(x.month.slice(5))}月`).join('、')}已经结清了，不能直接改`);
+    this.list = list;
+  }
+}
+// moves: [[单据, 1 加进来 / -1 拿掉], …]；同一艘船同一个月加起来没变（例如只改鱼名）就不算动到
+async function lockSettled(t, moves, reopen) {
+  const sum = new Map();
+  for (const [r, sign] of moves) {
+    const k = r.boatId + '|' + r.date.slice(0, 7);
+    sum.set(k, (sum.get(k) || 0) + sign * r.totalCents);
+  }
+  const hit = [];
+  for (const [k, cents] of sum) {
+    if (!cents) continue;
+    const at = k.lastIndexOf('|'), boatId = k.slice(0, at), month = k.slice(at + 1);
+    const b = await db.get(t, 'boats', boatId);
+    if (!b?.settled?.[month]) continue;
+    hit.push({ boatId, boatName: b.name, month });
+    if (reopen) {
+      delete b.settled[month];
+      if (b.settledInfo) delete b.settledInfo[month];
+      await db.putRow(t, 'boats', b);
+    }
+  }
+  if (hit.length && !reopen) throw new SettledError(hit);
+  return hit;
 }
 
 // 修改记录里每个版本存的样子：日期、单号、每行（鱼名、公斤、单价）、总数、谁、什么时候
@@ -89,8 +147,7 @@ export function describeChange(a, b, fmt) {
 export async function missingNosBefore(boatId, no, exceptId = null) {
   if (!/^\d{1,9}$/.test(String(no ?? ''))) return [];
   const n = Number(no);
-  const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
-    .filter((r) => !r.deleted && r.id !== exceptId && /^\d{1,9}$/.test(String(r.no ?? '')));
+  const rs = (await db.receiptsOfBoat(boatId)).filter((r) => !r.deleted && r.id !== exceptId && /^\d{1,9}$/.test(String(r.no ?? '')));
   const nums = new Set(rs.map((r) => Number(r.no)));
   const lower = Math.max(-1, ...[...nums].filter((x) => x < n));
   if (lower < 0 || n - lower < 2 || n - lower > 10) return [];
@@ -103,7 +160,7 @@ export async function missingNosBefore(boatId, no, exceptId = null) {
 export async function neighborDates(boatId, no, exceptId = null, extra = []) {
   if (!boatId || !/^\d{1,9}$/.test(String(no ?? ''))) return { prev: null, next: null };
   const n = Number(no);
-  const rs = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
+  const rs = (await db.receiptsOfBoat(boatId))
     .filter((r) => !r.deleted && r.id !== exceptId && r.date && /^\d{1,9}$/.test(String(r.no ?? '')))
     .map((r) => ({ no: String(r.no), n: Number(r.no), date: r.date }))
     // 还在排队、单上读得到日期的同一艘船的单也算（一次拍很多张旧单时，前后的单还没存）
@@ -139,7 +196,7 @@ export function datesBetween(prev, next, addDaysFn) {
 export async function farNo(boatId, no, exceptId = null) {
   if (!/^\d{1,9}$/.test(String(no ?? ''))) return null;
   const n = Number(no);
-  const nums = (await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId)))
+  const nums = (await db.receiptsOfBoat(boatId))
     .filter((r) => !r.deleted && r.id !== exceptId && /^\d{1,9}$/.test(String(r.no ?? ''))).map((r) => Number(r.no));
   if (nums.length < 3) return null;
   const near = nums.reduce((m, x) => (Math.abs(x - n) < Math.abs(m - n) ? x : m), nums[0]);
@@ -150,13 +207,12 @@ export async function farNo(boatId, no, exceptId = null) {
 export async function findSameNo(boatId, no, exceptId = null) {
   const v = normNo(no);
   if (!v) return null;
-  const rs = await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boatId));
-  return rs.find((r) => !r.deleted && r.id !== exceptId && normNo(r.no) === v) || null;
+  return (await db.receiptsOfBoat(boatId)).find((r) => !r.deleted && r.id !== exceptId && normNo(r.no) === v) || null;
 }
 
 // 一艘船：最后一次交易的日期、有单但还没标结清的月份（停用渔船前给她看）
 export async function boatOpenMonths(boat) {
-  const raw = await db.tx(['receipts'], 'readonly', (t) => db.getAllByIndex(t, 'receipts', 'boatId', boat.id));
+  const raw = await db.receiptsOfBoat(boat.id);
   const held = heldDupIds(raw);
   const rs = raw.filter((r) => !r.deleted && !held.has(r.id));
   const last = rs.reduce((m, r) => (r.date > m ? r.date : m), '');
@@ -169,33 +225,87 @@ export async function boatOpenMonths(boat) {
   return { last: last || null, count: rs.length, open: [...months.entries()].sort().map(([month, totalCents]) => ({ month, totalCents })) };
 }
 
-export const loadDraft = () => db.getMeta('draft');
+export async function loadDraft() {
+  const d = await db.getMeta('draft');
+  for (const l of d?.lines || []) { // 旧版存下来、还没存完的单：补上「单价从哪里来」
+    if (!l.confidence || l.priceSrc !== undefined) continue;
+    l.priceSrc = l.photoPriceCents != null && l.photoPriceCents === l.priceCents ? 'slip' : l.priceCents ? 'hist' : null;
+    l.histCents = l.priceSrc === 'hist' ? l.priceCents : null;
+  }
+  return d;
+}
 export const saveDraft = (d) => db.setMeta('draft', d);
 export const clearDraft = () => db.delMeta('draft');
 
-// 拍照单每行的颜色：red = 算不出钱（没鱼名 / 缺数量或单价），一定要补；
-// yellow = 很可能看错（篮子重量加起来、或船家写的金额跟算的不一样），提醒一下但不挡保存；其他都白底（看错了点一下就能改）
-export function lineState(l) {
-  if (!l.itemId || !l.qtyMilli || !l.priceCents) return 'red';
-  if (l.checked || !l.confidence) return '';
-  return partsDiffer(l) || writtenDiffers(l) || unsure(l) || nameGuessed(l) || photoPriceDiffers(l) || l.priceFromPhoto ? 'yellow' : '';
+// 一行里有什么要她看的：[{ cell: name/qty/price/amt/row, level, text, fixes: [{ label, patch }] }]
+//   red    = 算不出钱（没鱼名、缺数量或单价），一定要补
+//   strong = 很可能看错：标黄，核对时一个个带她看；有答案的给一按就改的按钮
+//   weak   = 知道一下就好（例如「上次 3.60」）：只写小字，不标黄。以前这些也标黄，一半以上的行都黄，真的看错反而看不出来
+// sure = 船家在单上写的总计跟算出来的一样：数字一定都读对了，不用再问
+export function lineIssues(l, sure = false) {
+  const out = [];
+  const ok = l.ok || {};
+  const add = (cell, level, text, fixes = []) => { if (level === 'red' || !(l.checked || ok[cell])) out.push({ cell, level, text, fixes }); };
+  if (l.aside) {
+    if (l.autoAside) add('row', 'strong', `「${l.itemName}」${l.autoAside}，是小计，没有算进去`, [{ label: '要算进去', patch: { aside: 0, autoAside: null } }]);
+    return out;
+  }
+  const q = l.qtyMilli, p = l.priceCents;
+  if (!l.itemId) add('name', 'red', l.rawText ? `单上写「${l.rawText}」，不知道是哪种鱼` : '还没选鱼名');
+  if (!(q > 0)) add('qty', 'red', '数量看不清');
+  if (!(p > 0)) add('price', 'red', '还没有单价');
+  if (!l.confidence) return out; // 手动加的行：都是她自己打的
+  if (l.maybeSub) add('row', 'strong', `${l.maybeSub}：可能是小计，会重复算钱`, [{ label: '是小计，不算', patch: { aside: 1 } }]);
+  if (nameGuessed(l)) add('name', 'strong', `单上写「${l.rawText}」，当成「${l.itemName}」`);
+  if (writtenDiffers(l)) add('amt', 'strong', `船家写 ${showRM(l.writtenAmountCents)}，算出来 ${showRM(lineAmount(q, p))}`, amountFixes(l));
+  if (sure || (l.writtenAmountCents != null && q > 0 && p > 0 && !writtenDiffers(l))) return out; // 金额对得上 = 数量、单价都读对
+
+  const fixQty = (v) => [{ label: `改成 ${formatQty(v)}`, patch: { qtyMilli: v } }];
+  const odd = q > 0 ? oddQty(q, l.usual) : null;
+  if (q > 0 && l.sumFix && l.sumFix !== q) add('qty', 'strong', `跟小计对不上，应该是 ${formatQty(l.sumFix)} 公斤`, fixQty(l.sumFix));
+  else if (partsDiffer(l)) add('qty', 'strong', `篮子加起来 ${formatQty(l.partsMilli)}，数量写 ${formatQty(q)}`, fixQty(l.partsMilli));
+  else if (odd) add('qty', 'strong', `平常 ${formatQty(l.usual.lo)}～${formatQty(l.usual.hi)} 公斤，这次 ${formatQty(q)}`, odd.fix ? fixQty(odd.fix) : []);
+
+  const slip = l.photoPriceCents ?? null, hist = l.histCents ?? null;
+  const use = (cents, src) => ({ label: `用 ${formatRM(cents)}`, patch: { priceCents: cents, priceSrc: src } });
+  if (p > 0 && l.priceSrc === 'hist') {
+    if (slip == null) add('price', l.blankPrice ? 'strong' : 'weak', `单上没写单价，用上次的 ${formatRM(p)}`, l.blankPrice ? [{ label: '这行不算', patch: { aside: 1 } }] : []);
+    else if (slip !== p) add('price', 'strong', `单价看不清：单上像是 ${formatRM(slip)}，先用上次的 ${formatRM(p)}`, [use(slip, 'slip')]);
+  } else if (p > 0 && l.priceSrc === 'slip') {
+    if (hist == null) add('price', unsure(l) ? 'strong' : 'weak', unsure(l) ? `单价像是 ${formatRM(p)}，看不太清楚` : '第一次的价钱');
+    else if (priceJump(p, hist)) add('price', 'strong', `单上写 ${formatRM(p)}，上次 ${formatRM(hist)}，差很多`, [use(hist, 'hist')]);
+    else if (p !== hist) add('price', unsure(l) ? 'strong' : 'weak', unsure(l) ? `单价像是 ${formatRM(p)}，上次 ${formatRM(hist)}` : `上次 ${formatRM(hist)}`, unsure(l) ? [use(hist, 'hist')] : []);
+  }
+  // 识别自己说没把握：价钱跟以前一样、公斤也在平常的范围，就不吵她；其他的请她看一眼
+  if (unsure(l) && q > 0 && p > 0 && !out.some((x) => x.level === 'strong')) {
+    const usual = l.usual?.n >= 3 && q >= l.usual.lo / 2 && q <= l.usual.hi * 2;
+    if (l.confidence === 'low' || !usual || p !== hist) add('qty', 'strong', '字不太清楚，请对一下数量');
+  }
+  return out;
 }
+// 船家写的金额对不上：从金额倒推，刚好推得出一个干净的数量或单价，就给她一按就改
+function amountFixes(l) {
+  const w = l.writtenAmountCents, out = [];
+  const q = Math.round((w * 1000) / l.priceCents / 100) * 100, p = Math.round((w * 1000) / l.qtyMilli);
+  if (q > 0 && q <= 999000 && lineAmount(q, l.priceCents) === w) out.push({ label: `数量改 ${formatQty(q)}`, patch: { qtyMilli: q } });
+  if (p > 0 && p <= 99999 && lineAmount(l.qtyMilli, p) === w) out.push({ label: `单价改 ${formatRM(p)}`, patch: { priceCents: p, priceSrc: 'slip' } });
+  return out;
+}
+// 拍照单每行的颜色：red 要补 / yellow 要看 / aside 不算钱 / '' 没事
+export function lineState(l, sure = false) {
+  if (l.aside) return 'aside';
+  const is = lineIssues(l, sure);
+  return is.some((x) => x.level === 'red') ? 'red' : is.some((x) => x.level === 'strong') ? 'yellow' : '';
+}
+// 哪一格要她特别对一下（表格里那一格加框）：name / qty / price / amt
+export const warnCells = (l, sure = false) => new Set(lineIssues(l, sure).filter((x) => x.level === 'strong').map((x) => x.cell));
+// 单上写的总计跟算出来的一样
+export const totalProven = (d) => d.writtenTotalCents != null && d.lines.length > 0 && d.writtenTotalCents === d.lines.reduce((s, l) => s + amountOf(l), 0);
+
 // 单上的字跟鱼名、别名都对不上，是猜的：识别常常这时候连数字也一起看错，就算它说有把握也标黄
 export const nameGuessed = (l) => !!l.nameGuess && !!l.itemId && l.itemId === l.ocrItemId;
-// 哪一格要她特别对一下（表格里那一格加框）：name / qty / price / amt
-export function warnCells(l) {
-  const c = new Set();
-  if (l.checked || !l.confidence) return c;
-  if (nameGuessed(l)) c.add('name');
-  if (partsDiffer(l)) c.add('qty');
-  if (photoPriceDiffers(l) || l.priceFromPhoto) c.add('price');
-  if (writtenDiffers(l)) c.add('amt');
-  return c;
-}
 // 识别自己说没把握（字太乱、看不清）：medium / low
 export const unsure = (l) => l.confidence === 'medium' || l.confidence === 'low';
-// 单上写的单价跟现在用的不一样（现在用的多半是这条鱼上次的价钱）：可能价钱变了，也可能认错鱼
-export const photoPriceDiffers = (l) => l.photoPriceCents != null && l.priceCents > 0 && l.photoPriceCents !== l.priceCents;
 // 单上分开写的篮子重量（61-30）加起来跟数量不一样：多半是数量读错了
 export const partsDiffer = (l) => l.partsMilli != null && l.qtyMilli != null && l.partsMilli !== l.qtyMilli;
 // 船家已经在单上写了金额，跟算出来的不一样（可能是谁算错了，或数量单价读错了）
@@ -206,8 +316,9 @@ export function validateDraft(d) {
   const errs = [];
   if (d.dateUnset) errs.push('单上读不到日期，请先选这张单是哪一天的');
   else if (!isDateStr(d.date)) errs.push('日期不对，请重新选');
-  if (!d.lines.length) errs.push('还没有加任何鱼');
+  if (!d.lines.some((l) => !l.aside)) errs.push('还没有加任何鱼');
   d.lines.forEach((l, i) => {
+    if (l.aside) return;
     if (!l.itemId) errs.push(`第 ${i + 1} 行还没选鱼名`);
     else if (!(l.qtyMilli > 0)) errs.push(`第 ${i + 1} 行「${l.itemName}」还没填数量`);
     else if (!(l.priceCents > 0)) errs.push(`第 ${i + 1} 行「${l.itemName}」还没填单价`);
@@ -216,42 +327,109 @@ export function validateDraft(d) {
   return errs;
 }
 
+// ───────── 平常几公斤 ─────────
+// 每条鱼平常一行几公斤（去掉最高、最低各一成）：这次差很多就提醒，多半是少一位或多一位数
+export async function usualQty(boatId) {
+  const all = new Map();
+  for (const r of (await live()).list) {
+    if (r.boatId !== boatId) continue;
+    for (const l of r.lines) { const a = all.get(l.itemId); if (a) a.push(l.qtyMilli); else all.set(l.itemId, [l.qtyMilli]); }
+  }
+  const out = new Map();
+  for (const [id, a] of all) {
+    a.sort((x, y) => x - y);
+    out.set(id, { n: a.length, lo: a[Math.floor(a.length * 0.1)], hi: a[Math.ceil(a.length * 0.9) - 1] });
+  }
+  return out;
+}
+// 差太多（不到平常最少的三分之一、或超过最多的三倍）→ { fix: 乘十或除十刚好在平常范围的数，没有就 null }
+export function oddQty(q, usual) {
+  if (!usual || usual.n < 4 || (q * 3 >= usual.lo && q <= usual.hi * 3)) return null;
+  const fix = [q * 10, q / 10].find((v) => v % 100 === 0 && v <= 999000 && v * 1.5 >= usual.lo && v <= usual.hi * 1.5);
+  return { fix: fix || null };
+}
+
+// ───────── 小计 ─────────
+// 船家有时先写总重（没写单价，划一横），下面再分等级写（B目力 76、A目力 115）。总重那一行再算一次，钱就多出一倍。
+// 找法：这一行的数量 = 单上连着 2 行以上、都写了单价的数量加起来；其中一行读少一位（115 读成 11.5）也找得出来
+// 回传 [{ i 第几行, sure 有没有把握, parts [哪几行], fix 读少一位的那行 { i, qtyMilli } 或 null }]
+export function findSubtotals(lines) {
+  const chars = (l) => new Set([...`${l.rawText || ''}${l.itemName || ''}`].filter((c) => /[\u4e00-\u9fff]/.test(c) && !'大中小次仔鱼各什没认出'.includes(c)));
+  const kin = (a, b) => { const s = chars(b); return [...chars(a)].some((c) => s.has(c)); }; // 鱼名有同一个字
+  const priced = (l) => l.photoPriceCents != null && l.qtyMilli > 0;
+  const out = [];
+  lines.forEach((l, i) => {
+    const blank = l.photoPriceCents == null;
+    if (!(l.qtyMilli > 0) || (!blank && l.confidence === 'high')) return;
+    let best = null;
+    const offer = (x) => { if (!best || x.score > best.score) best = x; };
+    for (let a = 0; a < lines.length; a++) {
+      const parts = [];
+      let sum = 0;
+      for (let b = a; b < lines.length && parts.length < 8 && b !== i && priced(lines[b]); b++) {
+        parts.push(b);
+        sum += lines[b].qtyMilli;
+        if (parts.length < 2) continue;
+        const near = parts.some((k) => kin(l, lines[k]));
+        if (sum === l.qtyMilli) offer({ i, parts: [...parts], fix: null, sure: blank && near, score: near ? 3 : 1 });
+        else if (blank && near) {
+          for (const k of parts) for (const v of [lines[k].qtyMilli * 10, lines[k].qtyMilli / 10]) {
+            if (v % 100 === 0 && v <= 999000 && sum - lines[k].qtyMilli + v === l.qtyMilli) offer({ i, parts: [...parts], fix: { i: k, qtyMilli: v }, sure: true, score: 2 });
+          }
+        }
+      }
+    }
+    if (best) { const { score, ...x } = best; out.push(x); }
+  });
+  return out;
+}
+// 刚认好的单：有把握的小计直接不算（核对时给她看，一按就能算回去），没把握的标出来问她
+export function markSubtotals(lines) {
+  for (const s of findSubtotals(lines)) {
+    const qty = (k) => (s.fix?.i === k ? s.fix.qtyMilli : lines[k].qtyMilli);
+    const sum = `${formatQty(lines[s.i].qtyMilli)} = ${s.parts.map((k) => formatQty(qty(k))).join(' + ')}`;
+    patchLine(lines[s.i], s.sure ? { aside: 1, autoAside: sum } : { maybeSub: sum });
+    if (s.fix) lines[s.fix.i].sumFix = s.fix.qtyMilli;
+  }
+}
+
 // ───────── 保存 ─────────
 // 第一步（事务外）：检查、算好每行金额和总额
 // 第二步（一个读写事务，里面只有 IndexedDB 读写）：单据 + 照片 + 价格重算 + 使用次数 + 别名学习 + 清草稿
 // 任何一步出错，整个事务撤回，一笔都不会写进去
-export async function commit(d) {
+// reopen：那个月已经结清了，她说还是要改 → 改回未结清（没给就丢 SettledError 让页面先问她）
+export async function commit(d, { reopen = false } = {}) {
   const errs = validateDraft(d);
   if (errs.length) throw new db.UserError(errs[0]);
-  const lines = d.lines.map((l) => ({ ...l, amountCents: lineAmount(l.qtyMilli, l.priceCents) }));
+  const all = d.lines.map(({ usual, ok, ...l }) => ({ ...l, amountCents: amountOf(l) })); // 只在核对时用的几格不存
+  const lines = all.filter((l) => !l.aside), aside = all.filter((l) => l.aside);
   const totalCents = sumTotal(lines);
   const no = String(d.no ?? '').trim();
 
-  return db.tx(['receipts', 'photos', 'prices', 'itemStats', 'items', 'settings', 'meta', 'conflicts'], 'readwrite', async (t) => {
+  return db.tx(['receipts', 'boats', 'photos', 'prices', 'itemStats', 'items', 'settings', 'meta', 'conflicts'], 'readwrite', async (t) => {
     let row;
-    const touched = new Set(); // 受影响的「鱼 + 日期」，要重算价格
     // 同一艘船、同一个单号已经有一张（没删的）：多半是同一张单存了两次，直接挡下
-    // 改旧单时单号没改就不挡（旧资料里已经重复的，要让她还能打开来改）
+    // 改旧单时单号和船都没改就不挡（旧资料里已经重复的，要让她还能打开来改）
     const old = d.editingId ? await db.get(t, 'receipts', d.editingId) : null;
-    if (no && (!old || normNo(old.no) !== normNo(no))) {
-      const same = (await db.getAllByIndex(t, 'receipts', 'boatId', d.boatId)).find((r) => !r.deleted && r.id !== d.editingId && normNo(r.no) === normNo(no));
+    if (no && (!old || normNo(old.no) !== normNo(no) || old.boatId !== d.boatId)) {
+      const same = (await db.boatReceipts(t, d.boatId)).find((r) => !r.deleted && r.id !== d.editingId && normNo(r.no) === normNo(no));
       if (same) throw new DuplicateNoError(same);
     }
+    const before = old && structuredClone(old); // 改之前那张：重算旧日期、旧船的价格用
+    await lockSettled(t, [...(before && !before.deleted ? [[before, -1]] : []), [{ boatId: d.boatId, date: d.date, totalCents }, 1]], reopen);
     if (d.editingId) {
       row = old;
       if (!row) throw new db.UserError('这张单找不到了');
-      const otherCopy = structuredClone(row); // 另一部手机改的那份（还没加她这次的修改记录），冲突时另存用
       // 修改记录：改之前的样子留下来（最多 20 次），看得到谁、什么时候改了什么
-      const before = snapshot(row);
-      const after = snapshot({ ...row, no, date: d.date, lines });
-      if (JSON.stringify({ ...before, at: 0, by: 0 }) !== JSON.stringify({ ...after, at: 0, by: 0 })) {
-        row.history = [...(row.history || []), before].slice(-HISTORY_MAX);
+      const was = snapshot(row);
+      const now = snapshot({ ...row, no, date: d.date, lines });
+      if (JSON.stringify({ ...was, at: 0, by: 0 }) !== JSON.stringify({ ...now, at: 0, by: 0 })) {
+        row.history = [...(row.history || []), was].slice(-HISTORY_MAX);
       }
       // 改单途中，别的手机改过的版本被同步进来了：以她这份为准，被盖掉的那份另存，不丢
       if ('baseSeq' in d && (row.serverSeq ?? null) !== d.baseSeq) {
-        await db.putRaw(t, 'conflicts', { id: `receipts|${row.id}|${Date.now()}`, store: 'receipts', rowId: row.id, local: otherCopy, at: Date.now(), resolved: 0 });
+        await db.putRaw(t, 'conflicts', { id: `receipts|${row.id}|${Date.now()}`, store: 'receipts', rowId: row.id, local: before, at: Date.now(), resolved: 0 });
       }
-      for (const l of row.lines) touched.add(l.itemId + '\n' + row.date);
     } else {
       row = db.newRow({ id: d.draftId, editedAt: null, createdAt: Date.now() }); // 第一次存的时间：两部手机存了同一张单时，留先存的
     }
@@ -262,6 +440,8 @@ export async function commit(d) {
       editedAt: d.editingId ? Date.now() : null,
       savedBy: d.by || row.savedBy || null, // 哪一部手机存的（设定里可以取名，例如「妈妈的手机」）
     });
+    if (aside.length) row.aside = aside; else delete row.aside;
+    if (d.auto) row.auto = 1; else delete row.auto; // 没有疑问、自动存的（她看过或改过就拿掉）
     await db.putRow(t, 'receipts', row);
 
     if (row.photoId) {
@@ -272,12 +452,7 @@ export async function commit(d) {
     // 别名学习：识别配对的鱼被她改成别的鱼 → 把图上原文记成这条鱼的别名
     for (const l of lines) if (l.rawText && l.ocrItemId !== l.itemId) await learnAlias(t, l.itemId, l.rawText);
 
-    for (const l of lines) touched.add(l.itemId + '\n' + row.date);
-    for (const k of touched) {
-      const [itemId, date] = k.split('\n');
-      await rebuildDayPrice(t, row.boatId, itemId, date);
-    }
-    await rebuildItemStatsForBoat(t, row.boatId);
+    await rebuildFor(t, before ? [before, row] : [row]);
 
     const st = await db.get(t, 'settings', 'main');
     if (st) { st.lastBoatId = row.boatId; await db.putRaw(t, 'settings', st); }
@@ -288,7 +463,7 @@ export async function commit(d) {
 }
 
 // 软删除 / 还原：单据和它的照片一起，价格和使用次数跟着重算（必须在含这几个表的读写事务里）
-const DEL_STORES = ['receipts', 'photos', 'prices', 'itemStats', 'items'];
+const DEL_STORES = ['receipts', 'boats', 'photos', 'prices', 'itemStats', 'items'];
 async function markDeleted(t, r, deleted, extra = {}) {
   r.deleted = deleted;
   Object.assign(r, extra);
@@ -299,21 +474,38 @@ async function markDeleted(t, r, deleted, extra = {}) {
     if (p && p.deleted !== deleted) { p.deleted = deleted; await db.putRow(t, 'photos', p); } // 照片资料本身永远留着
   }
 }
-async function rebuildFor(t, rs) {
-  for (const r of rs) for (const itemId of new Set(r.lines.map((l) => l.itemId))) await rebuildDayPrice(t, r.boatId, itemId, r.date);
-  for (const boatId of new Set(rs.map((r) => r.boatId))) await rebuildItemStatsForBoat(t, boatId);
+// 重算这几张单动到的价格和使用次数（改之前、改之后的样子都要给）。
+// 同一艘船同单号的其他张也一起算：多一张或少一张，会换成另一张算钱
+async function rebuildFor(t, rs, extraBoats = []) {
+  const byBoat = new Map([...extraBoats].map((b) => [b, []]));
+  for (const r of rs) byBoat.set(r.boatId, [...(byBoat.get(r.boatId) || []), r]);
+  for (const [boatId, mine] of byBoat) {
+    const nos = new Set(mine.map((r) => normNo(r.no)).filter(Boolean));
+    const near = nos.size ? (await db.boatReceipts(t, boatId)).filter((r) => nos.has(normNo(r.no))) : [];
+    await rebuildDayPrices(t, boatId, [...mine, ...near].flatMap((r) => r.lines.map((l) => [l.itemId, r.date])));
+    await rebuildItemStatsForBoat(t, boatId);
+  }
 }
-async function setDeleted(id, deleted) {
+// 同步进来的单：只重算动到的（以前每次都整本重算，几千张单要好几秒）。动很多就整本重算比较快
+export const rebuildTouched = (rows, boatIds = []) => (rows.length > 300 ? rebuildAllDerived()
+  : db.tx(['receipts', 'prices', 'itemStats', 'items'], 'readwrite', (t) => rebuildFor(t, rows, boatIds)));
+
+// 一次删（或拿回）几张；已经结清的月份先问（SettledError）
+export async function setDeletedMany(ids, deleted, { reopen = false } = {}) {
   return db.tx(DEL_STORES, 'readwrite', async (t) => {
-    const r = await db.get(t, 'receipts', id);
-    if (!r || r.deleted === deleted) return r;
-    await markDeleted(t, r, deleted);
-    await rebuildFor(t, [r]);
-    return r;
+    const rs = [];
+    for (const id of ids) {
+      const r = await db.get(t, 'receipts', id);
+      if (r && r.deleted !== deleted) rs.push(r);
+    }
+    await lockSettled(t, rs.map((r) => [r, deleted ? -1 : 1]), reopen);
+    for (const r of rs) await markDeleted(t, r, deleted);
+    await rebuildFor(t, rs);
+    return rs;
   });
 }
-export const deleteReceipt = (id) => setDeleted(id, 1);
-export const restoreReceipt = (id) => setDeleted(id, 0);
+export const deleteReceipt = async (id, opt) => (await setDeletedMany([id], 1, opt))[0];
+export const restoreReceipt = async (id, opt) => (await setDeletedMany([id], 0, opt))[0];
 
 // ───────── 同一张单存了两次 ─────────
 // 两部手机各自存了同一张单（离线时互相看不到，所以保存时挡不了），同步回来后：
@@ -321,12 +513,13 @@ export const restoreReceipt = (id) => setDeleted(id, 0);
 //   有一点不一样（例如有人打错一个数字）→ 先只算一张的钱，另一张等她选留哪张
 // 每部手机算出来留的是同一张（有照片的、先存的），所以两部手机一起做也不会打架
 export async function resolveDups({ rebuild = true } = {}) {
+  if (!dupGroups(await db.allReceipts()).length) return []; // 平常都没有，不用开写入的事务
   return db.tx(DEL_STORES, 'readwrite', async (t) => {
     const merged = [];
-    for (const g of dupGroups(await db.getAll(t, 'receipts'))) {
+    for (const g of dupGroups(await db.boatReceipts(t))) {
       for (const r of g.others) {
         if (!sameContent(g.keep, r)) continue;
-        await markDeleted(t, r, 1, { dupOf: g.keep.id });
+        await markDeleted(t, await db.get(t, 'receipts', r.id), 1, { dupOf: g.keep.id });
         merged.push({ id: r.id, keepId: g.keep.id, boatName: g.keep.boatName, no: g.keep.no, by: r.savedBy || null });
       }
     }
@@ -336,15 +529,17 @@ export async function resolveDups({ rebuild = true } = {}) {
 }
 
 // 还没选的重复单：[{ keep, others }]（keep 是现在算钱的那张）
-export const listDupGroups = async () => dupGroups(await db.dbGetAll('receipts'));
+export const listDupGroups = async () => dupGroups(await db.allReceipts());
 
 // 她选了留 keepId 这张：同一艘船、同一个单号的其他张都进回收站
-export async function keepDup(keepId) {
+export async function keepDup(keepId, { reopen = false } = {}) {
   return db.tx(DEL_STORES, 'readwrite', async (t) => {
     const keep = await db.get(t, 'receipts', keepId);
     if (!keep || keep.deleted) throw new db.UserError('这张单找不到了');
     const drop = (await db.getAllByIndex(t, 'receipts', 'boatId', keep.boatId))
       .filter((r) => !r.deleted && r.id !== keep.id && normNo(r.no) && normNo(r.no) === normNo(keep.no));
+    const now = dupGroups([keep, ...drop])[0]?.keep; // 现在算钱的是哪一张
+    if (now) await lockSettled(t, [[now, -1], [keep, 1]], reopen);
     for (const r of drop) await markDeleted(t, r, 1, { dupOf: keep.id });
     await rebuildFor(t, [keep, ...drop]);
     return drop.length;
@@ -363,16 +558,69 @@ export const getReceipt = (id) => db.dbGet('receipts', id);
 const newestFirst = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.savedAt || 0) - (a.savedAt || 0));
 
 // 算钱用的单：没删的；同一张单存了两次的只算一张（另一张在「重复的单」等她选）
-export async function listReceipts() {
-  const all = await db.dbGetAll('receipts');
-  const held = heldDupIds(all);
-  return all.filter((r) => !r.deleted && !held.has(r.id)).sort(newestFirst);
+// 算好的留着，单据没变就不再算（db.receiptsVersion）。拿到的单只能看，不能改
+let liveMemo = { v: -1, list: [] };
+async function live() {
+  const all = await db.allReceipts();
+  const v = db.receiptsVersion();
+  if (liveMemo.v !== v) {
+    const held = heldDupIds(all);
+    liveMemo = { v, list: all.filter((r) => !r.deleted && !held.has(r.id)).sort(newestFirst) };
+  }
+  return liveMemo;
 }
+export const listReceipts = async () => [...(await live()).list];
+
+// 每艘船每个月一行：几张、鱼钱、已经付的、还欠多少、结清了没有、结清后有没有再变。新的月份在前
+// 停用的、删掉的船也在里面：钱没算完就不能不见
+export async function monthTable() {
+  const { list } = await live();
+  const m = new Map();
+  for (const r of list) {
+    const k = r.boatId + '|' + r.date.slice(0, 7);
+    const x = m.get(k) || { count: 0, total: 0 };
+    x.count++;
+    x.total += r.totalCents;
+    m.set(k, x);
+  }
+  const out = [];
+  for (const boat of await boatsWithSlips()) {
+    const months = new Set([...m.keys()].filter((k) => k.startsWith(boat.id + '|')).map((k) => k.slice(boat.id.length + 1)));
+    for (const e of Object.values(boat.ledger || {})) if (!e.deleted) months.add(e.month);
+    for (const month of months) out.push(monthOfBoat(boat, month, m.get(boat.id + '|' + month)));
+  }
+  return out.sort((a, b) => (a.month < b.month ? 1 : a.month > b.month ? -1 : 0));
+}
+export function monthOfBoat(boat, month, { count, total } = { count: 0, total: 0 }) {
+  const paid = ledgerSum(boat, month), settled = boat.settled?.[month] || null, info = boat.settledInfo?.[month];
+  // 以前只有「结清」记号、没有付款记录的月份：当时的总数就是付掉的
+  const owed = paid || !settled ? total - paid : info ? total - info.total : 0;
+  return { boat, month, count, total, paid, settled, owed, changed: !!settled && !!info && info.total !== total, was: info?.total ?? null };
+}
+
+// 找单：单号、鱼名、船名、总数、日期都可以打，打几个字就要全部对得上
+export function matchReceipt(r, text) {
+  const [, m, d] = r.date.split('-').map(Number);
+  return String(text ?? '').trim().toLowerCase().split(/\s+/).filter(Boolean).every((w) => {
+    const dm = /^(\d{1,2})[/.-](\d{1,2})$/.exec(w), cn = /^(\d{1,2})月(?:(\d{1,2})[日号]?)?$/.exec(w);
+    if (dm && Number(dm[1]) === d && Number(dm[2]) === m) return true;
+    if (cn) return Number(cn[1]) === m && (!cn[2] || Number(cn[2]) === d);
+    const plain = w.replace(/,/g, '');
+    if (/^[\d.]+$/.test(plain) && (String(r.no ?? '').includes(plain) || formatRM(r.totalCents).startsWith(plain))) return true;
+    return String(r.no ?? '').toLowerCase().includes(w) || r.boatName.toLowerCase().includes(w)
+      || r.lines.some((l) => l.itemName.toLowerCase().includes(w) || String(l.rawText || '').toLowerCase().includes(w));
+  });
+}
+
+// 以前的版本会用上次的价钱盖过单上写的（第 38 版改掉）：已经存下来、识别有把握、她没点开核对过的，列出来给她看
+export const priceDoubts = async () => (await live()).list.filter((r) => r.lines.some(oldPriceDoubt));
+export const oldPriceDoubt = (l) => l.confidence === 'high' && !l.checked && l.priceSrc === undefined
+  && l.photoPriceCents != null && l.photoPriceCents !== l.priceCents;
 
 // 回收站：30 天内删掉的；超过 30 天只是不显示，资料和照片都不真删
 export async function listTrash() {
   const since = Date.now() - TRASH_DAYS * DAY;
-  return (await db.dbGetAll('receipts')).filter((r) => r.deleted && r.updatedAt >= since).sort((a, b) => b.updatedAt - a.updatedAt);
+  return (await db.allReceipts()).filter((r) => r.deleted && r.updatedAt >= since).sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 // 同一艘船出现相同单号的单据 id（提醒用，不阻止保存）
@@ -404,7 +652,7 @@ export function commonBase(a, b) {
 // 同一格两边改成不同的数，或者行数两边都变了，就合不起来，要她自己选一份
 // cur = 现在在用的那份；other = 被挤掉的那份。回传 { lines, no, date, clash: [白话], changes: { cur: [...], other: [...] } }
 export function mergeEdits(cur, other) {
-  const out = { clash: [], lines: null, no: null, date: null };
+  const out = { clash: [], lines: null, no: null, date: null, aside: cur?.aside || null };
   if (!cur || !other) { out.clash.push('其中一份已经没有了'); return out; }
   if (!!cur.deleted !== !!other.deleted) { out.clash.push('一部手机把这张单删掉了，另一部还在改'); return out; }
   const base = commonBase(cur, other);
@@ -422,7 +670,7 @@ export function mergeEdits(cur, other) {
   const cl = cur.lines.map(liveLine);
   const ol = other.lines.map(liveLine);
   if (bl.length !== cl.length || bl.length !== ol.length) {
-    if (same(cl, bl)) out.lines = other.lines.map((l) => ({ ...l }));
+    if (same(cl, bl)) { out.lines = other.lines.map((l) => ({ ...l })); out.aside = other.aside || null; } // 不算的行跟着同一份
     else if (same(ol, bl) || same(cl, ol)) out.lines = cur.lines.map((l) => ({ ...l }));
     else out.clash.push('两部手机都加了或删了鱼');
   } else {
@@ -457,6 +705,7 @@ export async function applyMerge(conflictId, by = null) {
     const before = snapshot(cur);
     const row = { ...cur, no: m.no, date: m.date, lines: m.lines, totalCents: sumTotal(m.lines), editedAt: Date.now(), savedBy: by || cur.savedBy || null, merged: 1 };
     row.history = [...(cur.history || []), before].slice(-HISTORY_MAX);
+    if (m.aside?.length) row.aside = m.aside; else delete row.aside;
     await db.putRow(t, 'receipts', row);
     await db.putRaw(t, 'conflicts', { ...c, resolved: 1, merged: 1, resolvedAt: Date.now() });
     return row;

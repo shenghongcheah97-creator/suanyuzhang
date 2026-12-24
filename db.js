@@ -12,7 +12,7 @@
 import { ZipWriter, readZip } from './zip.js';
 import { lineAmount, isDateStr, todayStr } from './calc.js';
 
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 let dbName = 'suanyuzhang';
 let dbPromise = null;
 
@@ -33,9 +33,11 @@ export function useDB(name) {
   dbPromise?.then((d) => d.close()).catch(() => {});
   dbName = name;
   dbPromise = null;
+  dropReceipts();
 }
 
 export async function deleteDB() {
+  dropReceipts();
   if (dbPromise) { (await dbPromise.catch(() => null))?.close(); dbPromise = null; }
   await new Promise((res, rej) => {
     const r = indexedDB.deleteDatabase(dbName);
@@ -64,11 +66,34 @@ function createV1(db) {
   db.createObjectStore('conflicts', { keyPath: 'id' });
 }
 
+// 第 2 版：照片表加索引。以前要知道「几张没上传、几张要拿回来」得把每张照片整张读一遍，一年几千张会卡住
+function addV2(photos) {
+  photos.createIndex('syncedAt', 'syncedAt');
+  photos.createIndex('cloudFileId', 'cloudFileId');
+  photos.createIndex('noImg', 'noImg');
+  const r = photos.openCursor();
+  r.onsuccess = () => {
+    const c = r.result;
+    if (!c) return;
+    if (!c.value.data) c.update(markImg(c.value));
+    c.continue();
+  };
+}
+// 这部手机没有图档的照片才有 noImg 这一格：'cloud' = 云端有、可以拿回来；'none' = 云端也没有（或还没传上去）
+export function markImg(p) {
+  if (p.data) delete p.noImg;
+  else p.noImg = p.cloudFileId && !p.cloudMissing ? 'cloud' : 'none';
+  return p;
+}
+
 export function openDB() {
   if (!dbPromise) {
     dbPromise = new Promise((res, rej) => {
       const r = indexedDB.open(dbName, DB_VERSION);
-      r.onupgradeneeded = (e) => { if (e.oldVersion < 1) createV1(r.result); };
+      r.onupgradeneeded = (e) => {
+        if (e.oldVersion < 1) createV1(r.result);
+        if (e.oldVersion < 2) addV2(r.transaction.objectStore('photos'));
+      };
       r.onsuccess = () => {
         const d = r.result;
         d.onversionchange = () => d.close();
@@ -91,7 +116,7 @@ export async function tx(stores, mode, fn) {
   const d = await openDB();
   const t = d.transaction(stores, mode);
   const done = new Promise((res, rej) => {
-    t.oncomplete = () => res();
+    t.oncomplete = () => { keepReceipts(t); res(); };
     t.onabort = () => rej(t.error || new Error('事务中止'));
   });
   let result;
@@ -110,9 +135,73 @@ const S = (t, store) => t.objectStore(store);
 export const get = (t, store, key) => req(S(t, store).get(key));
 export const getAll = (t, store) => req(S(t, store).getAll());
 export const getAllByIndex = (t, store, index, query) => req(S(t, store).index(index).getAll(query));
-export const putRaw = (t, store, row) => req(S(t, store).put(row));
-export const delRaw = (t, store, key) => req(S(t, store).delete(key));
-export const clearStore = (t, store) => req(S(t, store).clear());
+export function putRaw(t, store, row) {
+  if (store === 'receipts') wrote(t).set(row.id, structuredClone(row));
+  return req(S(t, store).put(row));
+}
+export function delRaw(t, store, key) {
+  if (store === 'receipts') wrote(t).drop = true;
+  return req(S(t, store).delete(key));
+}
+export function clearStore(t, store) {
+  if (store === 'receipts') wrote(t).drop = true;
+  return req(S(t, store).clear());
+}
+
+// ───────── 单据留一份在内存 ─────────
+// 每一页都要看全部单据，一年几千张，每次从资料库搬出来要大半秒。第一次读完就留着，之后存单、删单跟着改。
+// 事务真的完成了才改内存；中途出错撤回就不动。另一个分页改了单据，会通知这里重读。
+// 拿到的单据是大家共用的，只能看、不能改；要改的请在事务里用 get() 另外读一张
+// shortcut: 全部单据都在内存，一万张大约 30MB；真的到好几万张再改成只留最近两年
+let rc = null;      // id → 单据（包括已删除的）；null = 还没读
+let rcVer = 0;      // 每改一次加 1，算好的东西可以跟着它记住
+let rcLoad = null;
+let rcBoats = { v: -1, m: null };
+const rcWrites = new WeakMap(); // 事务 → 这次写了哪些单据
+const wrote = (t) => { if (!rcWrites.has(t)) rcWrites.set(t, new Map()); return rcWrites.get(t); };
+const rcTabs = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('suanyuzhang-receipts');
+if (rcTabs) rcTabs.onmessage = () => dropReceipts();
+function dropReceipts() { rc = null; rcLoad = null; rcVer++; }
+function keepReceipts(t) {
+  const w = rcWrites.get(t);
+  if (!w || (!w.size && !w.drop)) return;
+  if (w.drop || w.size > 500) dropReceipts();
+  else { rcVer++; if (rc) for (const [id, row] of w) rc.set(id, row); }
+  rcTabs?.postMessage(1);
+}
+export const receiptsVersion = () => rcVer;
+async function loadReceipts() {
+  while (!rc) {
+    rcLoad ||= tx(['receipts'], 'readonly', (t) => getAll(t, 'receipts'));
+    const p = rcLoad;
+    const rows = await p;
+    if (!rc && p === rcLoad) { rc = new Map(rows.map((r) => [r.id, r])); rcLoad = null; } // 读到一半被清掉的不算，重读
+  }
+  return rc;
+}
+// 全部单据（包括已删除的）
+export const allReceipts = async () => [...(await loadReceipts()).values()];
+function rowsOfBoat(boatId) {
+  if (rcBoats.v !== rcVer || !rcBoats.m) {
+    const m = new Map();
+    for (const r of rc.values()) { const a = m.get(r.boatId); if (a) a.push(r); else m.set(r.boatId, [r]); }
+    rcBoats = { v: rcVer, m };
+  }
+  return rcBoats.m.get(boatId) || [];
+}
+// 一艘船的全部单据（包括已删除的）
+export async function receiptsOfBoat(boatId) {
+  await loadReceipts();
+  return [...rowsOfBoat(boatId)];
+}
+// 同上，在事务里用：把这个事务刚写的也算进去。boatId 不给 = 全部渔船
+export async function boatReceipts(t, boatId) {
+  if (!rcWrites.has(t)) { wrote(t); await get(t, 'receipts', ''); } // 先读一次：排在前面的写入都做完、内存也跟上了，才看内存
+  if (!rc) return boatId ? getAllByIndex(t, 'receipts', 'boatId', boatId) : getAll(t, 'receipts');
+  const w = rcWrites.get(t);
+  const rows = boatId ? rowsOfBoat(boatId) : [...rc.values()];
+  return w?.size ? [...rows.filter((r) => !w.has(r.id)), ...[...w.values()].filter((r) => !boatId || r.boatId === boatId)] : [...rows];
+}
 
 // 单次读取的便捷写法
 export const dbGet = (store, key) => tx([store], 'readonly', (t) => get(t, store, key));
@@ -186,41 +275,37 @@ export const setMeta = (key, value) => tx(['meta'], 'readwrite', (t) => putRaw(t
 export const delMeta = (key) => tx(['meta'], 'readwrite', (t) => delRaw(t, 'meta', key));
 
 export async function countLocal() {
-  return tx(['receipts', 'photos'], 'readonly', async (t) => ({
-    receipts: (await getAll(t, 'receipts')).filter((r) => !r.deleted).length,
-    photos: await req(S(t, 'photos').count()),
-  }));
+  return {
+    receipts: (await allReceipts()).filter((r) => !r.deleted).length,
+    photos: await tx(['photos'], 'readonly', (t) => req(S(t, 'photos').count())),
+  };
 }
 
-// 照片表用游标一张张看（不一次把全部图档读进内存）；fn 回传 false 就停
-function eachPhoto(t, fn) {
-  return new Promise((res, rej) => {
-    const r = S(t, 'photos').openCursor();
-    r.onsuccess = () => {
-      const c = r.result;
-      if (!c || fn(c.value) === false) return res();
-      c.continue();
-    };
-    r.onerror = () => rej(r.error);
-  });
+// 照片：某个索引里没有的那些 id（空的不会进索引，所以「没进索引」= 那一格是空的）。只读 id，不读图档
+async function photoKeysWithout(t, index) {
+  const has = new Set(await req(S(t, 'photos').index(index).getAllKeys()));
+  return (await req(S(t, 'photos').getAllKeys())).filter((id) => !has.has(id));
 }
 
 // 待上传笔数
 export async function countPending() {
-  return tx(SYNC_STORES, 'readonly', async (t) => {
-    let n = 0;
-    for (const s of ['boats', 'items', 'receipts']) n += (await getAll(t, s)).filter((r) => r.syncedAt === null).length;
-    await eachPhoto(t, (p) => { if (p.syncedAt === null) n++; });
-    return n;
-  });
+  const dirty = (rows) => rows.filter((r) => r.syncedAt === null).length;
+  const rest = await tx(['boats', 'items', 'photos'], 'readonly', async (t) =>
+    dirty(await getAll(t, 'boats')) + dirty(await getAll(t, 'items'))
+    + (await req(S(t, 'photos').count())) - (await req(S(t, 'photos').index('syncedAt').count())));
+  return rest + dirty(await allReceipts());
 }
 
 // 待上传的资料（照片只拿资料，不带图档）
-export function listDirty(store) {
+export async function listDirty(store) {
+  if (store === 'receipts') return (await allReceipts()).filter((r) => r.syncedAt === null);
   return tx([store], 'readonly', async (t) => {
     if (store !== 'photos') return (await getAll(t, store)).filter((r) => r.syncedAt === null);
     const out = [];
-    await eachPhoto(t, (p) => { if (p.syncedAt === null) { const { data, ...meta } = p; out.push(meta); } });
+    for (const id of await photoKeysWithout(t, 'syncedAt')) {
+      const { data, ...meta } = await get(t, 'photos', id); // 一张张读，不会一次全部进内存
+      out.push(meta);
+    }
     return out;
   });
 }
@@ -229,46 +314,43 @@ export function listDirty(store) {
 export function photosToUpload(max) {
   return tx(['photos'], 'readonly', async (t) => {
     const ids = [];
-    await eachPhoto(t, (p) => {
-      if (p.data && !p.cloudFileId && p.serverSeq != null) ids.push(p.id);
-      return ids.length < max;
-    });
+    for (const id of await photoKeysWithout(t, 'cloudFileId')) {
+      const p = await get(t, 'photos', id);
+      if (p.data && p.serverSeq != null) ids.push(id);
+      if (ids.length >= max) break;
+    }
     return ids;
   });
 }
 
 // 本机没有图档、云端有的照片 id
-export function photosToDownload(max) {
-  return tx(['photos'], 'readonly', async (t) => {
-    const ids = [];
-    await eachPhoto(t, (p) => {
-      if (!p.data && p.cloudFileId && !p.cloudMissing) ids.push(p.id);
-      return ids.length < max;
-    });
-    return ids;
-  });
-}
+export const photosToDownload = (max) => tx(['photos'], 'readonly', (t) =>
+  req(S(t, 'photos').index('noImg').getAllKeys('cloud', Number.isFinite(max) ? max : undefined)));
 
 // 设定页：本机有图档的照片、云端已存的照片
-export function countPhotos() {
-  return tx(['photos'], 'readonly', async (t) => {
-    let local = 0, cloud = 0;
-    await eachPhoto(t, (p) => { if (p.data) local++; if (p.cloudFileId) cloud++; });
-    return { local, cloud };
-  });
-}
+export const countPhotos = () => tx(['photos'], 'readonly', async (t) => ({
+  local: (await req(S(t, 'photos').count())) - (await req(S(t, 'photos').index('noImg').count())),
+  cloud: await req(S(t, 'photos').index('cloudFileId').count()),
+}));
 
 // 换家庭码：这台手机的资料全部当成新的，下次同步搬进新家庭码
 export async function resetSyncState() {
   await tx([...SYNC_STORES, 'meta'], 'readwrite', async (t) => {
+    wrote(t).drop = true;
     for (const s of SYNC_STORES) {
-      const rows = s === 'photos' ? [] : await getAll(t, s);
-      if (s === 'photos') await eachPhoto(t, (p) => { rows.push(p); });
-      for (const r of rows) {
-        Object.assign(r, { syncedAt: null, serverSeq: null, serverUpdatedAt: null, localRevision: (r.localRevision || 0) + 1 });
-        if (s === 'photos') r.cloudFileId = null;
-        await putRaw(t, s, r);
-      }
+      await new Promise((res, rej) => { // 一笔笔改（照片很多时，不能一次全部读进内存）
+        const q = S(t, s).openCursor();
+        q.onerror = () => rej(q.error);
+        q.onsuccess = () => {
+          const c = q.result;
+          if (!c) return res();
+          const r = c.value;
+          Object.assign(r, { syncedAt: null, serverSeq: null, serverUpdatedAt: null, localRevision: (r.localRevision || 0) + 1 });
+          if (s === 'photos') { r.cloudFileId = null; markImg(r); }
+          c.update(r);
+          c.continue();
+        };
+      });
     }
     await delRaw(t, 'meta', 'syncCursor');
   });
@@ -375,7 +457,7 @@ export async function exportPhotosZip(month) {
   const manifest = [];
   for (const x of targets) {
     const p = await dbGet('photos', x.id); // 一张一张读，读完就交给 Blob
-    if (!p || (x.orphan && p.receiptId)) continue;
+    if (!p?.data || (x.orphan && p.receiptId)) continue; // 图档还没拿回来的先不放
     const taken = new Date(p.takenAt || Date.now());
     const file = `${x.base || '未存单_' + todayStr(taken)}_${p.id}${extOf(p.mime)}`;
     zip.add(file, new Uint8Array(p.data), x.when || taken);
@@ -405,10 +487,10 @@ export async function importPhotosZip(buf) {
       if (cur?.data) return false;
       if (cur) { // 只补图档，资料和同步状态不动
         Object.assign(cur, { data: data.slice().buffer, bytes: data.length, cloudMissing: 0 });
-        await putRaw(t, 'photos', cur);
+        await putRaw(t, 'photos', markImg(cur));
         return true;
       }
-      const { file, ...meta } = m;
+      const { file, noImg, ...meta } = m;
       await putRaw(t, 'photos', { ...meta, data: data.slice().buffer, syncedAt: null, localRevision: (meta.localRevision || 0) + 1, updatedAt: stamp() });
       return true;
     });
