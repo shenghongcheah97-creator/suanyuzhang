@@ -1462,8 +1462,10 @@ const SLIP_PRESETS = [
 // ═════════ 照片上直接写金额 ═════════
 // 不画新表格，直接用她拍的那张单（跟手上的纸一模一样：同样的字迹、位置），在每一行的「银额」格子里写上算好的金额
 // 格子位置是拍照时手机自己量的（rec.grid）；量不到就没有这个画面
+// 只有每一行都对过的（v 2）才写在照片上；以前存的没对过，可能写错行，只给看表格
+const photoGridOk = (rec) => rec.grid?.v === 2 && !!rec.grid.rows?.length;
 async function photoSlipView(rec, { copyId = null, onChange = () => {} } = {}) {
-  if (!rec.grid?.rows?.length) return null;
+  if (!photoGridOk(rec)) return null;
   const url = await photoUrl(rec.photoId);
   if (!url) return null;
   const copied = copyId && copyOn() ? await getCopied(copyId) : new Set();
@@ -1506,7 +1508,7 @@ async function photoSlipView(rec, { copyId = null, onChange = () => {} } = {}) {
 const slipModeMem = {};
 function slipPanel(rec, opts, page, defaultMode) {
   const wrap = h('div', { class: 'stack' });
-  const canPhoto = !!rec.grid?.rows?.length && !!rec.photoId;
+  const canPhoto = photoGridOk(rec) && !!rec.photoId;
   let mode = canPhoto ? (slipModeMem[page] || defaultMode) : 'table';
   const paint = async () => {
     const seg = canPhoto ? h('div', { class: 'seg' },

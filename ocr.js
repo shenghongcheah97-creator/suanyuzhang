@@ -227,7 +227,8 @@ export function slipMeta(data, today = todayStr()) {
 //   「总计」格子紧接在最后一行下面、一样高，要用识别给的总计位置把它分出来，不能当成一行
 // 给了「数量」那一栏的位置，还会看每一行数量格里有没有手写字（inked：有字的是第几行），用来改正识别读错的行号
 // 回传 { rows: [[ymin, xmin, ymax, xmax] …]（第 1 行开始，0～1000）, total, inked }；找不到就回传 null
-export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) {
+// mode = 'faint'：旧单簿那种淡红线。不看「够不够黑」，看「有没有比上下的纸深一点」，照片斜了也顺着斜的方向找
+export async function findAmountRows(blob, col, totalBox = null, qtyCol = null, mode = 'dark') {
   if (!Array.isArray(col) || col.length !== 2 || !(col[0] < col[1])) return null;
   const bmp = await createImageBitmap(blob);
   const W = bmp.width, H = bmp.height;
@@ -267,6 +268,8 @@ export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) 
     prof[y] = dark / sw;
     weak[y] = light / sw;
   }
+  let tilt = 0; // 横线往右每 1 点掉下几点（只有 faint 会量）
+  if (mode === 'faint') tilt = faintProfile(rowLum, sw, H, prof, weak);
   // 照片有点斜时格线会占好几排：上下 2 排合起来看
   const lines = [];
   let start = -1;
@@ -355,23 +358,57 @@ export async function findAmountRows(blob, col, totalBox = null, qtyCol = null) 
     const g2 = c2.getContext('2d', { willReadFrequently: true });
     g2.drawImage(bmp, qx + ix, 0, iw, H, 0, 0, iw, H);
     const q = g2.getImageData(0, 0, iw, H).data;
+    const drop = tilt * (qx + qw / 2 - (sx + sw / 2)); // 斜的照片：数量栏那边的格子高一点或低一点
     const ink = best.map(([a, b]) => {
-      const y0 = Math.round(a + (b - a) * 0.22), y1 = Math.round(b - (b - a) * 0.22);
+      const y0 = Math.max(0, Math.round(a + (b - a) * 0.22 + drop)), y1 = Math.min(H, Math.round(b - (b - a) * 0.22 + drop));
       const vals = [];
       for (let y = y0; y < y1; y++) for (let x = 0; x < iw; x++) { const i = (y * iw + x) * 4; vals.push(0.299 * q[i] + 0.587 * q[i + 1] + 0.114 * q[i + 2]); }
       if (!vals.length) return 0;
       const sorted = [...vals].sort((m, k) => m - k);
       const pap = sorted[Math.floor(sorted.length * 0.9)];
-      return vals.filter((v) => v < pap * 0.6).length / vals.length;
+      return vals.filter((v) => v < pap * (mode === 'faint' ? 0.7 : 0.6)).length / vals.length;
     });
     inked = ink.map((v, i) => (v > 0.025 ? i + 1 : 0)).filter(Boolean);
   }
+  // 第 1 格是不是表头：「银额」这一栏表头印了字，下面一格是空的
+  const amtInk = ([a, b]) => {
+    let d = 0, c = 0;
+    for (let y = Math.round(a + (b - a) * 0.22); y < b - (b - a) * 0.22; y++) for (let x = 0; x < sw; x++) { c++; if (rowLum[y * sw + x] < paper[y] * 0.75) d++; }
+    return c ? d / c : 0;
+  };
+  const head = amtInk(best[0]) > 0.02 && amtInk(best[1]) < amtInk(best[0]) * 0.5;
   bmp.close?.();
   return {
+    head,
     rows: best.map(([a, b]) => [n(a, H), n(x0, W), n(b, H), n(x1, W)]),
     total: total ? [n(total[0], H), n(x0, W), n(total[1], H), n(x1, W)] : (totalBox || null),
     inked,
   };
+}
+
+// 淡的格线：每一点跟它上面、下面几点比，深一点就算；再试几个倾斜角度，取线条最集中的那个。
+// 结果写进 prof / weak（每一排有几成的点是线），回传斜度
+function faintProfile(rowLum, sw, H, prof, weak) {
+  const off = Math.max(3, Math.round(H / 300));
+  const hit = new Uint8Array(H * sw);
+  for (let y = off; y < H - off; y++) for (let x = 0; x < sw; x++) {
+    const i = y * sw + x, v = rowLum[i];
+    if (v < 0.95 * Math.min(rowLum[i - off * sw], rowLum[i + off * sw])) hit[i] = 1;
+  }
+  let best = null;
+  for (let k = -12; k <= 12; k++) {
+    const slope = k / 100, p = new Float32Array(H);
+    let e = 0;
+    for (let y = 0; y < H; y++) {
+      let c = 0;
+      for (let x = 0; x < sw; x++) { const yy = Math.round(y + slope * (x - sw / 2)); if (yy >= 0 && yy < H) c += hit[yy * sw + x]; }
+      p[y] = c / sw;
+      e += p[y] ** 3;
+    }
+    if (!best || e > best.e) best = { e, p, slope };
+  }
+  for (let y = 0; y < H; y++) { prof[y] = best.p[y]; weak[y] = Math.min(1, best.p[y] * 1.3); }
+  return best.slope;
 }
 
 // 数量栏在 y 这一排附近有没有横的格线（中间 76%，不看左右的竖线）
@@ -404,28 +441,35 @@ export async function measureDraft(d, raw) {
   if (!d.photoId || !raw?.amountCol) return;
   const p = await db.dbGet('photos', d.photoId);
   if (!p?.data) return;
-  let found = null;
-  try { found = await findAmountRows(new Blob([p.data], { type: p.mime || 'image/jpeg' }), raw.amountCol, raw.totalBox, raw.qtyCol); } catch { found = null; }
-  if (!found) return;
-  const rows = alignRows(found, d.lines.map((l) => l.row));
-  d.grid = { rows: found.rows, total: found.total };
-  if (rows) d.lines.forEach((l, i) => { l.row = rows[i]; });
+  const blob = new Blob([p.data], { type: p.mime || 'image/jpeg' });
+  const founds = [];
+  for (const mode of ['dark', 'faint']) founds.push(await findAmountRows(blob, raw.amountCol, raw.totalBox, raw.qtyCol, mode).catch(() => null));
+  const ok = pickGrid(founds, d.lines.map((l) => l.row));
+  if (ok) d.grid = { v: 2, rows: ok.rows, total: ok.total }; // v 2 = 每一行都对过，才准写在照片上
+}
+
+// 两种找法挑一个能用的：自己的行号要全对；另一种找法看到的有字行数不能比识别的多
+// （比较多 = 这一种少找了最上面一行，或识别漏读了一行，写上去会错行）
+export function pickGrid(founds, modelRows) {
+  const n = founds.map((f) => (f?.inked?.length || 0) - (f?.head && f.inked?.[0] === 1 ? 1 : 0));
+  return founds.find((f, i) => f && n.every((c, k) => k === i || c <= modelRows.length) && alignRows(f, modelRows)) || null;
 }
 
 // 识别读的行号 vs 手机看到有手写字的行：
-//   每一行都差同样多（例如都多 1）→ 是手机把表头的一部分当成第 1 行了，格子往下挪，用识别的行号
-//   只有个别不一样 → 识别读错了那一行，用有字的行
-//   行数对不上 → 都不改
-// found 会被改（拿掉多出来的格子）；回传每一行的行号，或 null
+//   每一行都一样 → 可以用
+//   每一行都刚好多 1 → 手机把表头当成第 1 行了，拿掉那一格就可以用
+//   其他（行数不同、有一行对不上）→ 不能确定，回传 null：宁可不写在照片上，也不要写错行
+// found 会被改（拿掉表头那一格）；回传每一行的行号，或 null
 export function alignRows(found, modelRows) {
-  const ink = found?.inked;
-  if (!ink || ink.length !== modelRows.length || !ink.length) return null;
+  let ink = found?.inked;
+  if (!ink?.length || !modelRows.length || !modelRows.every(Number.isInteger)) return null;
+  if (found.head && ink[0] === 1 && ink.length === modelRows.length + 1) ink = ink.slice(1); // 表头「数量」两个字也被当成有字
   const k = ink[0] - modelRows[0];
-  if (modelRows.every(Number.isInteger) && k > 0 && ink.every((r, i) => r - modelRows[i] === k) && found.rows.length - k >= 4) {
-    found.rows = found.rows.slice(k);
-    found.inked = ink.map((r) => r - k);
-  }
-  return [...found.inked];
+  if (ink.length !== modelRows.length || k < 0 || k > 1 || (k && ink.length < 2) || !ink.every((r, i) => r - modelRows[i] === k)) return null;
+  if (found.rows.length - k < 4) return null;
+  found.rows = found.rows.slice(k);
+  found.inked = [...modelRows];
+  return [...modelRows];
 }
 
 // ───────── 纸单的颜色（表头底色、表头字、格线）─────────
