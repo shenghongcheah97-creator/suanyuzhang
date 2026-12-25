@@ -85,7 +85,7 @@ export async function pageBatch(show) {
       const hand = s.d.source !== 'photo', key = hand || s.ver + JSON.stringify(s.others()); // 自己没改、别张的单号和日期也没变：上次算的还能用
       if (s.key !== key) s.todo = hand ? [{ key: 'hand|' + s.d.draftId, d: s.d, title: '手动输入到一半', text: `打了 ${s.d.lines.length} 行，还没存。`, acts: [['接着打', () => openQueued({ photoId: s.d.photoId }), 'primary']] }] : await s.desk.findTodo();
       s.key = key;
-      s.n = s.todo.length + (hand ? 0 : s.d.lines.filter(unnamed).length);
+      s.n = s.todo.length + (!hand && s.d.lines.some(unnamed) ? 1 : 0); // 没记过的鱼名，最后一次一起问：几种都算一处
       for (const x of s.todo) out.push(x.where === 'no' ? x : { ...x, title: `${s.d.no} ${x.title}` });
     }
     const news = photoOnes().flatMap((s) => s.d.lines.filter(unnamed).map((l) => l.lineId + l.itemName)).join();
