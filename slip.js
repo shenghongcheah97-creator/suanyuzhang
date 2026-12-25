@@ -29,12 +29,12 @@ export async function queueDates(d) {
     if (q.photoId === d.photoId) continue;
     if (q.draft) { if (q.draft.boatId === d.boatId) out.push(dayOf(q.draft)); continue; }
     const m = q.raw ? ocr.slipMeta(q.raw) : {};
-    if (m.no && m.date && boats.boatMatchesText(boat, m.boat)) out.push({ no: m.no, date: m.date });
+    if (m.no && m.date && !m.date2 && boats.boatMatchesText(boat, m.boat)) out.push({ no: m.no, date: m.date });
   }
   return out;
 }
-// 给别张单参考的日期：还没选、照单号推出来的不算；sure = 她看过了
-export const dayOf = (d) => ({ no: d.no, date: d.dateUnset || d.dateByNo ? null : d.date, sure: !!d.ok?.date });
+// 给别张单参考的日期：还没选、还不一定是哪个、照单号推出来的不算；sure = 她看过了
+export const dayOf = (d) => ({ no: d.no, date: d.dateUnset || d.dateByNo || d.date2 ? null : d.date, sure: !!d.ok?.date });
 // 日期还不一定的，看前后单号（单簿的号是照日子用的）：
 //   单上没写 → 推得出就填上，核对时请她对一下；两次看到的不一样、只有一个排得进前后两张中间 → 就是那个，不用问
 export async function autoDate(d, others = null) {
@@ -334,14 +334,8 @@ async function openLine(d, { item = null, idx = null, field = 'qty', heard = nul
   if (editorOpen || document.querySelector('.layer')) return;
   editorOpen = true;
   try {
-    const l0 = idx != null ? d.lines[idx] : null;
-    let it = item || (l0?.itemId ? { id: l0.itemId, name: l0.itemName } : null);
-    if (!it) { // 还没认出是什么鱼：先选
-      it = await chooseItem(d.boatId, l0?.rawText || '');
-      if (!it) return;
-    }
-    const usual = await receipts.usualQty(d.boatId);
-    lineEditor(d, it, l0, { hist: await priceOf(d, it.id), usual, field, heard, url }, done);
+    const l0 = idx != null ? d.lines[idx] : null, it = item || { id: l0.itemId, name: l0.itemName }; // 还不知道是哪种鱼的（id 是空的）也可以先改数字
+    lineEditor(d, it, l0, { hist: it.id ? await priceOf(d, it.id) : null, usual: await receipts.usualQty(d.boatId), field, heard, url }, done);
   } finally { editorOpen = false; }
 }
 
@@ -401,30 +395,35 @@ function lineEditor(d, item, l0, { hist, usual, field, heard, url }, done) {
     okBtn.disabled = !next && !(q && p && amt > 0);
   }
 
-  function save() {
+  async function save() {
     const q = qty(), p = price();
     if (q && !p) { active = 'price'; note = ''; return paint(); }
     if (!(q && p && lineAmount(q, p) > 0)) return;
+    close();
+    toast(`${l0 ? '改好了' : '加进去了'}　${item.name}　RM ${showRM(lineAmount(q, p))}`);
     const all = [...baskets, ...(now() ? [now()] : [])];
     const extra = { priceSrc: src, ...(baskets.length ? { parts: all.map((m) => m / 1000), partsMilli: q } : {}) };
     let l = l0;
     if (l0) {
+      if (l0.itemId !== item.id) await setFish([d], l0, item); // 刚才按「换」换了鱼名
       delete l0.maybeSub;
       receipts.patchLine(l0, { ...extra, qtyMilli: q, priceCents: p, checked: true, aside: 0, autoAside: null, struck: 0, ...(l0.confidence ? { histCents: hist } : {}) });
     } else {
       l = receipts.makeLine(item, q, p, extra);
       d.lines.push(l);
     }
-    close();
     done(l0 ? 'edit' : 'add', l);
-    toast(`${l0 ? '改好了' : '加进去了'}　${item.name}　RM ${showRM(l.amountCents)}`);
   }
-  const swap = async () => { // 换鱼名：公斤不动；单价照规则重挑（自己打的留着）
+  const swap = async () => { // 换鱼名：公斤不动；单价照规则重挑（自己打的留着）。按「改好了」才真的换
     const it = await chooseItem(d.boatId, l0?.rawText || '');
     if (!it || it.id === item.id) return;
     item = it;
     hist = await priceOf(d, it.id);
-    if (l0) { await setFish([d], l0, it); if (src !== 'typed') { f.price = { str: l0.priceCents ? formatRM(l0.priceCents) : '', fresh: !!l0.priceCents }; src = l0.priceSrc ?? null; } } else if (src !== 'typed') { f.price = { str: hist ? formatRM(hist) : '', fresh: !!hist }; src = hist != null ? 'hist' : null; }
+    if (src !== 'typed') {
+      const to = l0 ? receipts.relinkLine(structuredClone(l0), it, hist) : { priceCents: hist, priceSrc: hist != null ? 'hist' : null };
+      f.price = { str: to.priceCents ? formatRM(to.priceCents) : '', fresh: !!to.priceCents };
+      src = to.priceSrc ?? null;
+    }
     dirty = true;
     paint();
   };
@@ -613,14 +612,16 @@ export function slipDesk(d, { changed, drop, open = null, url = null, orig = nul
       const near = await receipts.nearDates(d.boatId, d.no, null, extra), odd = receipts.oddDates([...near, { no: String(d.no), n, date: d.date }].sort((a, b) => a.n - b.n));
       const good = near.filter((x) => !odd.has(x.no)), prev = good.filter((x) => x.n < n).at(-1), next = good.find((x) => x.n > n);
       const b = d.dateByNo, days = receipts.datesBetween(prev, next, addDays), wrong = odd.has(String(d.no));
+      const years = !!d.date2 && d.date2.slice(4) === d.date.slice(4); // 只有年份不一样
       const day = formatDateCN(d.date), said = (x) => `${x.no} 是 ${formatDateCN(x.date)}`;
       const why = b ? `单上没写日期，照单号排是 ${day}（${said(b.prev)}，${said(b.next)}）`
+        : years ? `照单上写的年份是 ${day}，一年多以前了。这张单是哪一年的？`
         : d.date2 ? `日期看成 ${day} 或 ${formatDateCN(d.date2)}，单上写哪个？`
           : !d.dateFromPhoto ? '' : d.date > today ? `日期看成 ${day}，比今天还晚`
             : wrong ? `日期看成 ${day}，可是 ${[prev, next].filter(Boolean).map(said).join('，')}`
               : d.date < addDays(today, -35) && !near.some((x) => x.date >= addDays(d.date, -31) && x.date <= addDays(d.date, 31)) ? `日期看成 ${day}，是一个多月以前` : '';
       const list = [d.date, d.date2, ...(days.length <= 3 ? days : []), ...(wrong && !days.length ? [prev?.date, next?.date] : [])];
-      if (why) add({ where: 'date', level: 'strong', title: '日期', text: why, area: d.dateBox, day: pickDay, acts: [...new Set(list.filter(Boolean))].sort().map((v) => [formatDateCN(v) + (v === d.date && !d.date2 ? '，没错' : ''), () => pickDay(v), 'yes-btn']) });
+      if (why) add({ where: 'date', level: 'strong', title: '日期', text: why, area: d.dateBox, day: pickDay, acts: [...new Set(list.filter(Boolean))].sort((p, q) => ((p > q) !== years ? 1 : -1)).map((v) => [years ? `${v.slice(0, 4)} 年` : formatDateCN(v) + (v === d.date && !d.date2 ? '，没错' : ''), () => pickDay(v), 'yes-btn']) });
     }
 
     const sure = receipts.totalProven(d), rowNo = new Map(slipRows(d.lines).map((r) => [r.idx, r.no]));

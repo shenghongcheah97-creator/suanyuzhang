@@ -149,7 +149,7 @@ export async function pageMonth(show, boatId, month, alone = false) {
     h('div', { class: 'stack' },
       monthBar(month, move),
       h('div', { class: 'card mon-card' },
-        money(h('span', null, '鱼钱', h('small', { class: 'mon-sub' }, `${x.count} 张单　${formatQty(x.qty)} 公斤`)), showRM(x.total)),
+        money(h('span', null, '鱼钱', h('small', { class: 'mon-sub' }, h('span', null, `${x.count} 张单`), h('span', null, `${formatQty(x.qty)} 公斤`))), showRM(x.total)),
         x.ledger.map((e) => money(h('span', null, entryText(e), h('small', null, `　${formatDateCN(e.date)}`)), `− ${showRM(e.cents)}`, 'entry', ro ? null : () => dropEntry(e))),
         x.settled ? null : h('div', { class: 'mon-owed' }, h('span', null, x.owed < 0 ? '多付了' : '还欠'), h('div', { class: 'sum-big' }, h('small', null, 'RM '), showRM(Math.abs(x.owed)))),
         x.settled ? h('div', { class: 'settled-bar' }, icon('check'), h('span', { class: 'grow' }, `${formatDateCN(todayStr(new Date(x.settled)))}结清`), ro ? null : btn('改回去', unsettle, 'plain small-btn')) : null,

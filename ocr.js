@@ -234,9 +234,11 @@ function slipDay(text, year, today) {
 export function slipMeta(data, today = todayStr()) {
   const noOf = (v) => (typeof v === 'string' && /^\d{1,9}$/.test(v) ? v : null);
   const boatOf = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, 20) || null : null);
-  const dayOf = (v) => slipDay(v, data?.year, today), also = data?.also || {};
+  const dayOf = (v) => slipDay(v, data?.year, today), also = data?.also || {}, thisYear = (v) => slipDay(v, null, today);
   const pair = (of, a, b) => { const x = of(a), y = of(b); return [x ?? y, x && y && x !== y ? y : null]; };
-  const [no, no2] = pair(noOf, data?.slipNo, also.slipNo), [date, date2] = pair(dayOf, data?.date, also.date), [boat, boat2] = pair(boatOf, data?.boat, also.boat);
+  const [no, no2] = pair(noOf, data?.slipNo, also.slipNo), [date, other] = pair(dayOf, data?.date, also.date), [boat, boat2] = pair(boatOf, data?.boat, also.boat);
+  // 照单上的年份是一年多以前：多半是写错（一月还写旧的年份）或看错。两个年份都留着，看前后的单号、或问她
+  const [recent] = pair(thisYear, data?.date, also.date), date2 = other || (date && recent !== date ? recent : null);
   return {
     no, date, boat, style: slipStyleFrom(data?.style), writtenTotalCents: cents(data?.writtenTotal),
     ...(no2 ? { no2 } : {}), ...(date2 ? { date2 } : {}), ...(boat2 ? { boat2 } : {}), ...(also.writtenTotal ? { total2: cents(also.writtenTotal) } : {}),

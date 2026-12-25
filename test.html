@@ -402,6 +402,10 @@ check('别行都写了单价、这行没写 → 不能悄悄用以前的，标�
   const C = { ...X, history: H, lines: [L('牛腩', 18500, 800), L('金板', 12000, 700)] };
   check('同一格两边改成不一样：合不起来', receipts.mergeEdits(B, C).clash, ['第 1 行「牛腩」的数量']);
   check('找不到改之前的样子：合不起来', receipts.mergeEdits({ ...A, history: [] }, B).clash.length, 1);
+  const snap = (lines) => ({ date: '2026-12-18', no: '1', totalCents: 0, lines }), say = { date: String, qty: (q) => String(q / 1000), rm: (c) => (c / 100).toFixed(2) };
+  const two = [['目力', 76000, 290], ['牛腩', 1000, 160], ['目力', 115000, 310]];
+  check('改了什么：同名的鱼有几行，只讲真的改了的那行', receipts.describeChange(snap(two), snap([two[0], two[1], ['目力', 110000, 310]]), say), ['「目力」115 → 110 公斤']);
+  check('改了什么：同名的删掉一行，讲得出是哪行', receipts.describeChange(snap(two), snap(two.slice(1)), say), ['删掉「目力」76 公斤']);
 }
 pd2.lines.splice(2, 1);
 check('可以直接保存', receipts.validateDraft(pd2), []);
@@ -694,6 +698,7 @@ check('改成 404 → 不再因为篮子标红', receipts.partsDiffer(gd.lines[0
 check('日期：还没到的日子算去年（一月看十二月的单）', ocr.slipMeta({ date: '30/12' }, '2027-01-05').date, '2026-12-30');
 check('日期：不存在的日子 → 不用', [ocr.slipMeta({ date: '31/2' }, '2026-12-03').date, ocr.slipMeta({ date: '5/13' }, '2026-12-03').date, ocr.slipMeta({ date: 'abc' }).date], [null, null, null]);
 check('单上有写年份 → 用单上的（一月补拍前年的单也对）；年份不合理就不理它', [ocr.slipMeta({ date: '24/9', year: 25 }, '2026-12-03').date, ocr.slipMeta({ date: '24/9', year: 2026 }, '2026-12-03').date, ocr.slipMeta({ date: '24/9', year: 19 }, '2026-12-03').date, ocr.slipMeta({ date: '24/12', year: 26 }, '2026-12-03').date], ['2025-09-24', '2026-09-24', '2026-09-24', '2025-12-24']);
+check('日期：照单上的年份是一年多以前（一月还写旧的年份）→ 今年的也留着；日子正常就没有第二个', [ocr.slipMeta({ date: '3/1', year: 26 }, '2027-01-04'), ocr.slipMeta({ date: '3/1', year: 27 }, '2027-01-04'), ocr.slipMeta({ date: '30/12', year: 26 }, '2027-01-04')].map((m) => [m.date, m.date2 || null]), [['2026-01-03', '2027-01-03'], ['2027-01-03', null], ['2026-12-30', null]]);
 check('单号只收数字', [ocr.slipMeta({ slipNo: '26388' }).no, ocr.slipMeta({ slipNo: '2a' }).no], ['26388', null]);
 title('用说的：一句话 → 鱼名、公斤、单价');
 {

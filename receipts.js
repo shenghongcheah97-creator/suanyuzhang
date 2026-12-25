@@ -144,20 +144,20 @@ export function describeChange(a, b, fmt) {
   const out = [];
   if (a.date !== b.date) out.push(`日期 ${fmt.date(a.date)} → ${fmt.date(b.date)}`);
   if (String(a.no) !== String(b.no)) out.push(`单号 ${a.no || '（没填）'} → ${b.no || '（没填）'}`);
-  const key = (l) => l[0];
-  const bm = new Map(b.lines.map((l) => [key(l), l]));
-  const am = new Map(a.lines.map((l) => [key(l), l]));
-  for (const l of a.lines) {
-    const n = bm.get(key(l));
-    if (!n) out.push(`删掉「${l[0]}」`);
-    else if (n[1] !== l[1] || n[2] !== l[2]) {
+  // 同一种鱼可以有好几行（目力 A、B）：没变的先对掉，剩下的同名的照顺序对
+  const added = [...b.lines], take = (same) => { const i = added.findIndex(same); return i < 0 ? null : added.splice(i, 1)[0]; };
+  const kg = (l) => `「${l[0]}」${fmt.qty(l[1])} 公斤`;
+  for (const l of a.lines.filter((x) => !take((n) => n[0] === x[0] && n[1] === x[1] && n[2] === x[2]))) {
+    const n = take((x) => x[0] === l[0]);
+    if (!n) out.push(`删掉${kg(l)}`);
+    else {
       const parts = [];
       if (n[1] !== l[1]) parts.push(`${fmt.qty(l[1])} → ${fmt.qty(n[1])} 公斤`);
       if (n[2] !== l[2]) parts.push(`单价 RM ${fmt.rm(l[2])} → ${fmt.rm(n[2])}`);
       out.push(`「${l[0]}」${parts.join('，')}`);
     }
   }
-  for (const l of b.lines) if (!am.has(key(l))) out.push(`加了「${l[0]}」`);
+  for (const l of added) out.push(`加了${kg(l)}`);
   if (a.totalCents !== b.totalCents) out.push(`总数 RM ${fmt.rm(a.totalCents)} → ${fmt.rm(b.totalCents)}`);
   return out;
 }

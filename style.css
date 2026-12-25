@@ -541,7 +541,7 @@ button.rec:active { background: var(--brand-soft); }
 .nb { display: inline-block; }
 .nb + .nb { margin-left: 1em; }
 .rec-boat { max-width: 100%; font-size: 1.2rem; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mon-sub { display: block; font-size: 1rem; font-weight: 600; color: var(--ink-2); }
+.mon-sub { display: flex; flex-wrap: wrap; column-gap: 1em; font-size: 1rem; font-weight: 600; color: var(--ink-2); }
 .rec-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 1rem; font-weight: 600; color: var(--ink-2); }
 .rec-tags { display: flex; gap: .3rem; flex-wrap: wrap; margin-top: 4px; }
 .rec-tags .tag { font-size: .9rem; }

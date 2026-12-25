@@ -54,16 +54,23 @@ export async function pageBatch(show) {
       dirty.add(d);
       if (dirty.size === 3) { more1 = true; break; } // 做好三张就先画出来给她看，剩下的接着做
     }
-    for (const s of photoOnes()) if ((s.d.dateUnset || s.d.date2) && !s.d.ok?.date) { await autoDate(s.d, s.others()); dirty.add(s.d); } // 别张来了，说不定就推得出日期
+    for (const d of await guessDays()) dirty.add(d);
     if (dirty.size) await ocr.setQueueDrafts([...dirty]);
     if (!counted) { for (const s of slips.values()) s.key = null; names.key = null; } // 存好的单、鱼名可能也变了：全部重算
     counted = false;
   }
+  // 日期还不一定的：别张来了、或她刚答了别张，说不定就推得出来。回传试过的那几张
+  async function guessDays() {
+    const out = photoOnes().filter((s) => (s.d.dateUnset || s.d.date2) && !s.d.ok?.date);
+    for (const s of out) { await autoDate(s.d, s.others()); s.ver += 1; }
+    return out.map((s) => s.d);
+  }
   const changed = async (ds) => {
     for (const d of ds) d.touched = 1;
     for (const s of slips.values()) if (ds.includes(s.d)) s.ver += 1;
+    const also = await guessDays();
     await paint(); // 先换下一题，再写进手机：清单很长时写一次要 0.1 秒
-    await ocr.setQueueDrafts(ds);
+    await ocr.setQueueDrafts([...ds, ...also]);
   };
 
   // ── 要她看的 ──
