@@ -791,6 +791,7 @@ async function readGroup(group, onChange) {
     const quota = e.code === 'google_quota' || e.code === 'quota';
     if (quota || e.code === 'login' || e instanceof TypeError) { // 次数用完、连不上：不算试过，全部先排着
       if (quota) await db.setMeta(PAUSE_KEY, quotaBack().at);
+      else if (e instanceof TypeError && navigator.onLine && group.length > 1) pace.group = group.length - 1; // 有网却连不上：可能一次送太多（云端算不完、讯号弱），下次少送一张，不要一直送同一组
       for (const x of left) await (quota && x.reads?.length ? miss(x, 0) : back(x));
       later(onChange, quota ? 3600000 : 60000);
       return true;

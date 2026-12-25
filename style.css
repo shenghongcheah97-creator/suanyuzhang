@@ -315,7 +315,7 @@ label.btn { position: relative; overflow: hidden; }
 .topbar h1 { font-size: min(1.5rem, 8vw); font-weight: 900; line-height: 1.2; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .btn.back { width: auto; flex: none; gap: 2px; min-height: 2.8rem; padding: .3rem .8rem .3rem .3rem; border: 0; border-radius: 49.95rem; box-shadow: var(--shadow); }
 .btn.back .icon { width: 1.5rem; height: 1.5rem; }
-:root[data-font="xl"] .topbar h1 { font-size: min(1.5rem, 6.4vw); }
+:root[data-font="xl"] .topbar .back ~ h1 { font-size: min(1.5rem, 6.4vw); } /* 左边有「返回」才缩小，不然特大字的标题反而比标准小 */
 .topbar .btn.small-btn { min-height: 2.8rem; border: 0; border-radius: 49.95rem; box-shadow: var(--shadow); }
 
 .title { font-size: 1.6rem; font-weight: 900; text-align: center; margin: .6rem 0 .7rem; }

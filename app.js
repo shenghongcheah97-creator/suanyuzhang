@@ -9,7 +9,7 @@ import * as boats from './boats.js';
 import * as receipts from './receipts.js';
 import * as sync from './sync.js';
 import * as ocr from './ocr.js';
-import { state, readOnly, refreshSettings, refreshIdle, installIdle, busyNow, recordCard } from './common.js';
+import { state, readOnly, refreshSettings, refreshIdle, installIdle, busyNow, recordCard, boatText } from './common.js';
 import { takePhotos, pickAlbum, onQueueChange, pageShared } from './photos.js';
 import { pageBatch } from './batch.js';
 import { draftPage, startManual, pageConfirm, pageEdit, pageNew } from './slip.js';
@@ -101,7 +101,7 @@ async function pageHome(show) {
     dups.length ? todo('receipt', `${dups.length} 张单存了两次，选留哪张`, () => go('#/dups')) : null,
     conflicts.length ? todo('alert', `${conflicts.length} 笔两部手机同时改了，选要哪一份`, () => go('#/conflicts')) : null,
     doubts.length ? todo('money', `${doubts.length} 张旧单的单价要对一下`, () => go('#/doubts')) : null,
-    unpaid.length ? todo('calendar', `${monthShortCN(last)}没结清：${unpaid.length === 1 ? `${unpaid[0].boat.name} RM ${showRM(unpaid[0].owed)}` : `${unpaid.length} 艘船`}`, () => { state.monMonth = last; go(unpaid.length === 1 ? `#/month/${unpaid[0].boat.id}/${last}` : '#/monthly'); }) : null,
+    unpaid.length ? todo('calendar', unpaid.length === 1 ? `${monthShortCN(last)}还欠${boatText(unpaid[0].boat.name)} RM\u00a0${showRM(unpaid[0].owed)}` : `${monthShortCN(last)}没结清：${unpaid.length} 艘船`, () => { state.monMonth = last; go(unpaid.length === 1 ? `#/month/${unpaid[0].boat.id}/${last}` : '#/monthly'); }) : null,
     state.install && !isStandalone() && !noInstall ? h('div', { class: 'todo' }, icon('home'), h('span', { class: 'grow' }, '放到手机桌面，下次一按就开'), btn('放', installApp, 'primary small-btn'), btn('不用', async () => { await db.setMeta('installNo', 1); redraw(); }, 'plain small-btn')) : null,
   ];
   // 最多占两行：拍单子的大按钮一定要看得到。超过两件，其余的收起来，按了才打开

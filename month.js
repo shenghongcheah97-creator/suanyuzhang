@@ -8,7 +8,7 @@ import { showRM, formatQty, parsePay, monthOf, todayStr, addMonths, formatDateCN
 import * as boats from './boats.js';
 import * as receipts from './receipts.js';
 import * as sync from './sync.js';
-import { state, readOnly, deviceLabel, lazyList, recordCard, boatLabel, sendPics } from './common.js';
+import { state, readOnly, deviceLabel, lazyList, recordCard, boatLabel, boatText, sendPics } from './common.js';
 import { monthFiles, slipFiles } from './pics.js';
 
 const { LEDGER_KINDS } = boats;
@@ -109,7 +109,7 @@ export async function pageMonth(show, boatId, month, alone = false) {
       const v = await chooseDialog({ title: `这个月多付了 RM ${showRM(-x.owed)}`, options: [{ label: `记到${monthShortCN(addMonths(month, 1))}，下次少付`, value: 'next', cls: 'row' }, { label: '不用记，直接结清', value: 'ok', cls: 'row' }] });
       if (!v) return;
       if (v === 'next') next = -x.owed;
-    } else if (!(await confirmDialog({ title: `${monthShortCN(month)}结清了？`, text: `${boat.name}　RM ${showRM(x.total)}`, ok: '结清' }))) return;
+    } else if (!(await confirmDialog({ title: `${monthShortCN(month)}结清了？`, text: `${boatText(boat.name)}　RM ${showRM(x.total)}`, ok: '结清' }))) return;
     try {
       const ids = [], by = deviceLabel(), date = todayStr();
       if (cents) ids.push(await boats.addLedger(boatId, { month, kind: 'paid', cents, date, by }));

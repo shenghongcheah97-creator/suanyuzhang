@@ -71,7 +71,8 @@ async function photoPic(r, url) {
 
 function tablePic(r, st) {
   const lines = allLines(r), rows = slipRows(lines).filter((x) => x.idx != null), H = 66, top = 214;
-  const cols = [M, M + 64, 560, 716, 872, W - M]; // 行、摘要、数量、价目、银额 的左右边
+  const cols = [M, M + 64, 520, 662, 804, W - M]; // 行、摘要、数量、价目、银额 的左右边；银额要放得下 12,345.60
+  const room = (i) => cols[i + 1] - cols[i] - 24;
   const [c, g] = canvas(W, top + H * (rows.length + 2) + M);
   text(g, r.boatName, M, 78, { size: 60, bold: true, max: 600 });
   text(g, `单号 ${r.no || '—'}`, W - M, 62, { size: 40, bold: true, align: 'right', max: 380 });
@@ -83,16 +84,18 @@ function tablePic(r, st) {
   rows.forEach(({ no, idx }, i) => {
     const l = lines[idx], mid = y(i + 1) + H / 2, color = l.aside ? '#999' : '#1a1a1a';
     text(g, no, (cols[0] + cols[1]) / 2, mid, { size: 26, align: 'center', color: '#777' });
-    text(g, (l.parts?.length ? l.parts.join('-') + '　' : '') + l.itemName, cols[1] + 14, mid, { size: 38, max: cols[2] - cols[1] - 24, color });
-    text(g, l.qtyMilli ? formatQty(l.qtyMilli) : '', cols[3] - 14, mid, { size: 38, align: 'right', color });
-    text(g, l.priceCents ? formatRM(l.priceCents) : '', cols[4] - 14, mid, { size: 38, align: 'right', color });
-    text(g, l.aside ? '不算' : showRM(lineAmount(l.qtyMilli, l.priceCents)), cols[5] - 14, mid, { size: 40, bold: !l.aside, align: 'right', color });
+    const kg = (l.parts || []).join('-'), two = kg.length > 17; // 篓数多：公斤写上面，鱼名写下面，不会被切掉
+    if (two) text(g, kg, cols[1] + 14, mid - 17, { size: 26, max: room(1), color });
+    text(g, (kg && !two ? kg + '　' : '') + l.itemName, cols[1] + 14, two ? mid + 14 : mid, { size: two ? 32 : 38, max: room(1), color });
+    text(g, l.qtyMilli ? formatQty(l.qtyMilli) : '', cols[3] - 14, mid, { size: 38, align: 'right', max: room(2), color });
+    text(g, l.priceCents ? formatRM(l.priceCents) : '', cols[4] - 14, mid, { size: 38, align: 'right', max: room(3), color });
+    text(g, l.aside ? '不算' : showRM(lineAmount(l.qtyMilli, l.priceCents)), cols[5] - 14, mid, { size: 40, bold: !l.aside, align: 'right', max: room(4), color });
   });
   const end = y(rows.length + 1);
   g.fillStyle = '#fff6d6';
   g.fillRect(cols[0], end, cols[5] - cols[0], H);
   text(g, '总计', cols[4] - 14, end + H / 2, { size: 38, bold: true, align: 'right' });
-  text(g, showRM(sumTotal(r.lines)), cols[5] - 14, end + H / 2, { size: 44, bold: true, align: 'right', max: cols[5] - cols[4] - 20 });
+  text(g, showRM(sumTotal(r.lines)), cols[5] - 14, end + H / 2, { size: 44, bold: true, align: 'right', max: room(4) });
   g.strokeStyle = st.line;
   g.lineWidth = 2;
   g.beginPath();

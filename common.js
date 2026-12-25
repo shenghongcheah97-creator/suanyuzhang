@@ -10,7 +10,7 @@ import * as boats from './boats.js';
 import * as receipts from './receipts.js';
 import * as ocr from './ocr.js';
 
-export const APP_VERSION = 40; // 每次上线跟 sw.js 的 VERSION 一起加 1
+export const APP_VERSION = 41; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 export const state = {
   settings: null,
@@ -181,6 +181,7 @@ export function recordCard(r, { dup = false, title = r.boatName, sub = null, onc
 }
 // 卡片下面多一颗按钮（例如「拿回来」）
 export const cardWith = (card, button) => h('div', { class: 'rec-act' }, card, button);
+export const boatText = (name) => (/^\d+$/.test(name) ? '船\u00a0' + name : name); // 船名常常就是船号：旁边有金额时写「船 5000」，不然会看成 5000 块
 export const boatLabel = (b) => b.name + (b.deleted ? '（已删除）' : b.active ? '' : '（已停用）');
 
 // ───────── 一行一行的选单（像手机的设定）─────────
