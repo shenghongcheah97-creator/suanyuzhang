@@ -10,7 +10,7 @@ import * as boats from './boats.js';
 import * as receipts from './receipts.js';
 import * as ocr from './ocr.js';
 
-export const APP_VERSION = 39; // 每次上线跟 sw.js 的 VERSION 一起加 1
+export const APP_VERSION = 40; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 export const state = {
   settings: null,

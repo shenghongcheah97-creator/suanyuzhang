@@ -168,9 +168,9 @@ export function validateOcr(data, items) {
   const fishOf = (l) => {
     const a = find(l);
     if (!l.also?.name) return a;
-    const b = find(l.also.name), better = b.exact && !a.exact ? b : a;
-    // 两次都是同一条鱼；或一次写的就是认得的鱼、另一次只是字读差了（记号一样）：就是它，不用问
-    if ((a.item && a.item === b.item) || (a.exact !== b.exact && fishMarks(a.rawText) === fishMarks(b.rawText))) return better;
+    const b = find(l.also.name);
+    // 两次都是同一条鱼，不用问。只有一次是认得的鱼也要问：新的船清单里没有「目孔」，另一次看成「圆利」刚好有，就会悄悄存错
+    if (a.item && a.item === b.item) return b.exact && !a.exact ? b : a;
     if (!a.item && !b.item && fishKey(a.rawText) === fishKey(b.rawText)) return a;
     const [x, y] = !a.item && b.item ? [b, a] : [a, b];
     return { ...x, fish: { item: y.item, rawText: y.rawText } };

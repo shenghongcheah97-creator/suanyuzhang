@@ -505,7 +505,9 @@ title('两次认字对起来（reads.js）');
   const wild = ocr.validateOcr({ lines: [L('毛仔', 1.5, 3.5, { also: { name: { rawText: '目空', matchedItemName: null } } })] }, its)[0];
   check('鱼名两次是两种鱼 → 两个都留着问', [wild.item.name, wild.also.fish.item.name], ['毛仔', '目空']);
   const typo = ocr.validateOcr({ lines: [L('毛子', 1.5, 3.5, { also: { name: { rawText: '毛仔', matchedItemName: null } } })] }, its)[0];
-  check('一次写的就是认得的鱼、另一次没有配到 → 记号不同才问', [typo.item?.name, !!typo.also?.fish], ['毛仔', true]);
+  check('一次写的就是认得的鱼、另一次没有配到 → 也要问', [typo.item?.name, !!typo.also?.fish], ['毛仔', true]);
+  const fresh = ocr.validateOcr({ lines: [L('目孔', 118, 1.6, { also: { name: { rawText: '圆利', matchedItemName: '圆利' } } })] }, [...its, { id: 'yl', name: '圆利', aliases: [] }])[0];
+  check('单上写「目孔」（还没记过）、另一次看成清单里有的「圆利」→ 要问，不能悄悄存成圆利', [fresh.item?.name, fresh.also?.fish?.rawText], ['圆利', '目孔']);
 
   // 圈里的 ② 两个模型都看成 ①：价钱对不上 ①、却跟 ② 差不多
   const gb = await boats.addBoat('等级船'); for (const n of ['各里①', '各里②', '目力']) await boats.addItem(gb.id, n);

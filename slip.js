@@ -280,7 +280,8 @@ async function changeBoat(d) {
 function lineArea(d, l, cell) {
   const g = d.grid?.v === 2 && Number.isInteger(l?.row) ? d.grid.rows[l.row - 1] : null, b = l?.box || (g && [g[0], d.grid.q ?? Math.max(0, g[1] - 300), g[2], g[3]]);
   if (!b) return null;
-  const [x0, x1] = cell === 'name' ? [0, b[1]] : cell === 'row' ? [0, b[3]] : cell === 'amt' ? [b[1], 1000] : [b[1], b[3]];
+  const by = cell === 'name' && d.lines.some((x) => x.parts?.length) ? 300 : 1000; // 有写每篓公斤（61-30）的单，鱼名写在数量旁边，不在最左边
+  const [x0, x1] = cell === 'name' ? [Math.max(0, b[1] - by), b[1]] : cell === 'row' ? [0, b[3]] : cell === 'amt' ? [b[1], 1000] : [b[1], b[3]];
   const [y0, y1] = g ? [g[0], g[2]].map((y) => y + (d.grid.t || 0) * ((x0 + x1 - g[1] - g[3]) / 2)) : [b[0], b[2]];
   return [y0, x0, y1, x1];
 }
@@ -650,7 +651,8 @@ export function slipDesk(d, { changed, drop, open = null, url = null, orig = nul
   // 两次看到的鱼名不一样，她选了一个：记过的就是那条鱼；没记过的，跟别的新鱼名最后一起加
   const takeFish = async (l, f) => {
     l.rawText = f.rawText; // 只有对的那个写法才记成别名
-    if (f.itemId) return pick(l, { id: f.itemId, name: f.itemName });
+    const item = f.itemId ? { id: f.itemId, name: f.itemName } : boats.findItemByText(await boats.listItems(d.boatId), newName(f.rawText)); // 认的时候还没有、刚才别张单加过了
+    if (item) return pick(l, item);
     receipts.relinkLine(l, null);
     receipts.answered(l, { flag: 'fish' });
     return save();
