@@ -939,7 +939,7 @@ check('天气位置：定位四舍五入到 0.01 度、没有就用网络位置�
   [worker.weatherPlace({ lat: 2.234, lon: 102.25 }, {}), worker.weatherPlace({ lat: '2' }, { latitude: '3.14', longitude: '101.69' }), worker.weatherPlace({}, {})],
   [{ lat: 2.23, lon: 102.25, src: 'gps' }, { lat: 3.1, lon: 101.7, src: 'ip' }, { lat: 2.2, lon: 102.2, src: 'default' }]);
 check('天气资料只留要用的；15 分钟雨量换成每小时', [worker.cleanWeather({ current: { weather_code: 95, temperature_2m: 27.3, precipitation: 4.2, cloud_cover: 100, interval: 900 }, daily: { sunrise: ['2026-12-06T07:08'], sunset: ['2026-12-06T19:05'] } }), worker.cleanWeather({ current: {} })],
-  [{ code: 95, temp: 27.3, rain: 16.8, cloud: 100, sunrise: '07:08', sunset: '19:05' }, null]);
+  [{ code: 95, sky: 3, temp: 27.3, rain: 16.8, cloud: 100, sunrise: '07:08', sunset: '19:05' }, null]);
 // 2026-12-07 马六甲真实资料：一直在下雨打雷，模型「现在」只说阵雨 0.35 毫米（15 分钟）→ 以前画成阴天
 check('过去一小时打过雷就算打雷，雨量看最近半小时', [worker.cleanWeather({
   current: { time: '2026-12-07T18:15', interval: 900, weather_code: 80, temperature_2m: 26.8, precipitation: 0.35, cloud_cover: 98 },
@@ -956,6 +956,9 @@ check('高空薄云不当阴天，雷达没雨时按低中云量判晴阴', [
   worker.withRadar(worker.cleanWeather({ current: { weather_code: 51, temperature_2m: 28, precipitation: 0.2, cloud_cover: 80, cloud_cover_low: 7, cloud_cover_mid: 32, cloud_cover_high: 67, interval: 900 } }), { dbz: 0, rain: 0 }),
   worker.withRadar(worker.cleanWeather({ current: { weather_code: 95, temperature_2m: 27, precipitation: 0.5, cloud_cover: 95, cloud_cover_low: 10, cloud_cover_mid: 65, cloud_cover_high: 95, interval: 900 } }), { dbz: 0, rain: 0 }),
 ].map((w) => sky.weatherKind(w.code, w.rain)), ['clear', 'few', 'cloudy']);
+// 2026-12-25 下午 2 点真实资料：哥打峇鲁低云 60～86%，卫星照片却大致晴；梳邦真的阴
+const sunny = (weather_code, low, shortwave_radiation, terrestrial_radiation, dbz = 0) => { const w = worker.withRadar(worker.cleanWeather({ current: { weather_code, temperature_2m: 30, precipitation: 0, cloud_cover: 100, cloud_cover_low: low, cloud_cover_mid: 18, cloud_cover_high: 100, shortwave_radiation, terrestrial_radiation, interval: 900 } }), { dbz, rain: worker.dbzToRain(dbz) }); return sky.weatherKind(w.code, w.rain); };
+check('白天照「太阳有几成照到地面」分晴阴，不看云量；有雨照样是雨；晚上看云量', [sunny(51, 86, 660, 1190), sunny(3, 86, 800, 1190), sunny(81, 87, 315, 1218), sunny(1, 0, 200, 1190), sunny(3, 86, 660, 1190, 30), sunny(3, 86, 0, 0), sunny(3, 5, 0, 0)], ['few', 'clear', 'cloudy', 'cloudy', 'rain', 'cloudy', 'few']);
 check('晚上 9 点到半夜 4:59 提醒休息', [calc.isRestTime(at(20, 59)), calc.isRestTime(at(21)), calc.isRestTime(at(2)), calc.isRestTime(at(5))], [false, true, true, false]);
 check('过了半夜还算前一晚（同一晚只提醒一次）', [calc.nightOf(at(22)), calc.nightOf(at(1, 30, 4))], ['2026-12-03', '2026-12-03']);
 check('跨月的半夜也对', calc.nightOf(new Date(2027, 0, 1, 2)), '2026-12-31');
