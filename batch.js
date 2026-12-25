@@ -158,6 +158,7 @@ export async function pageBatch(show) {
   async function paint() {
     const my = ++turn, [todos, pause] = await Promise.all([findAll(), ocr.queuePause()]);
     const wait = queue.filter((q) => q.status === 'waiting' || q.status === 'working'), unseen = queue.filter((q) => q.status === 'done' && !forHer(q));
+    const held = wait.length && wait.every((q) => q.after > Date.now()); // 剩下的都在等比较准的模型有空
     const x = todos.find((t) => t.key === at) || todos[0] || null, photoId = x?.photoId || x?.d?.photoId || null, url = await photoUrl(photoId);
     const ready = mine().filter((s) => !s.n && s.d.source === 'photo' && !receipts.validateDraft(s.d).length), sum = ready.reduce((n, s) => n + sumTotal(s.d.lines), 0);
     const nos = wait.length ? [] : photoOnes().map((s) => s.d), key = nos.map((d) => d.boatId + d.no).join();
@@ -171,9 +172,11 @@ export async function pageBatch(show) {
 
     const note = !wait.length ? null
       : !navigator.onLine ? '现在没有网络。照片都存好了，有网就会自己接着认。'
-        : pause ? `今天免费的认字次数用完了，${quotaBack().text}会自己接着认。赶时间就点那张照片，手动输入。` : null;
+        : pause ? `今天免费的认字次数用完了，${quotaBack().text}会自己接着认。赶时间就点那张照片，手动输入。`
+          : held ? `认字的电脑现在很忙，还有 ${wait.length} 张没认准。过一会儿会自己再认，可以先做别的。` : null;
     const force = () => { ocr.processQueue(onQueueChange, { force: true }); toast('再试一次…'); };
-    fill(top, note ? h('div', { class: 'hint stack' }, note, btn('再试一次', force, 'plain'))
+    const now = async () => { await ocr.useReads(); await refresh(); };
+    fill(top, note ? h('div', { class: 'hint stack q-note' }, note, held && wait.some((q) => q.reads?.length) ? btn('不等了，先看', now, 'plain') : btn('再试一次', force, 'plain'))
       : wait.length || unseen.length ? h('div', { class: 'working' }, h('div', { class: 'spinner small' }), h('p', null, !wait.length ? '正在看哪几张可以自动存…' : `正在认字，还有 ${wait.length} 张…`)) : null);
 
     paintRows(photoId);

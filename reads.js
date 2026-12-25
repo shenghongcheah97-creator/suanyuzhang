@@ -69,11 +69,11 @@ function mergeLine(x, y) {
   return out;
 }
 
-// reads：云端回来的 [{ strong, lines, slipNo, date … }]，比较准的在前面，一次或两次
+// reads：云端回来的 [{ by 哪个模型, strong, lines, slipNo, date … }]。同一个模型只算一次；比较准的先用，最多用两次
 // 回传跟读一次同样格式的一份（后面的步骤不用分两种），不一样的地方在 also；没有一次读得出来就是 null
 // solo：只有一次读得出来、或两次都是比较会看错的模型 → 没有对照，不能当成都对
 export function mergeReads(reads) {
-  const list = (reads || []).filter((r) => Array.isArray(r?.lines) && r.lines.length), [a, b] = list;
+  const seen = new Set(), list = (reads || []).filter((r) => Array.isArray(r?.lines) && r.lines.length && !(r.by && seen.has(r.by)) && seen.add(r.by)).sort((x, y) => !!y.strong - !!x.strong), [a, b] = list;
   if (!a) return null;
   if (!b) return { ...a, solo: 1 };
   const out = { ...a, lines: pairUp(a.lines, b.lines).map(([x, y]) => mergeLine(x, y)) }, also = {};

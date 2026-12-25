@@ -562,7 +562,8 @@ button.rec:active { background: var(--brand-soft); }
 .fold[open] summary { margin-bottom: .5rem; }
 
 /* 等着核对的单 */
-.working { display: flex; align-items: center; gap: .7rem; margin-bottom: .6rem; padding: .6rem .8rem; border-radius: var(--r); background: var(--surface); box-shadow: var(--shadow); font-weight: 700; }
+.q-note, .working { margin-bottom: .6rem; }
+.working { display: flex; align-items: center; gap: .7rem; padding: .6rem .8rem; border-radius: var(--r); background: var(--surface); box-shadow: var(--shadow); font-weight: 700; }
 .q-row { display: flex; align-items: stretch; gap: .4rem; }
 .q-row > .rec { flex: 1; min-width: 0; }
 .q-row > .btn { width: auto; flex: none; }

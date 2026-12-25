@@ -638,21 +638,23 @@ export function slipStyleFrom(st) {
   return isHex(st.line) || isHex(st.headerBg) || isHex(st.headerText) ? out : null;
 }
 
-// 呼叫 Worker：一次送几张照片，每张两个模型各读一次。回传每张合起来的一份（还没对应到哪艘船的鱼），读不出来的是 null
+// 呼叫 Worker：一次送几张照片，每张两个模型各读一次。回传 { reads: [每张照片读到的几次], busy }（还没对应到哪艘船的鱼）
+// busy：比较准的模型太忙没有答，过一下再送会比较准；skip：已经答过的模型，不用再问
 // 家庭码由 sync.post 放进 POST body；识别次数用完时，错误里带白话中文（e.userMessage）
 let oldCloud = false; // 云端还没换新版：它只会读第一张、只读一次
-export async function readSlips(blobs, items) {
+export async function readSlips(blobs, items, skip = []) {
   const [image, ...more] = await Promise.all(blobs.map(blobToBase64));
   const out = await post('/ocr', {
-    mime: 'image/jpeg', image, more,
+    mime: 'image/jpeg', image, more, skip,
     candidates: items.slice(0, 300).map((i) => ({ name: i.name, aliases: (i.aliases || []).slice(0, 30).map((a) => a.text) })), // Worker 的上限
   }, TIMEOUT);
   oldCloud = !Array.isArray(out?.slips);
-  return oldCloud ? [mergeReads([out])] : blobs.map((_, i) => mergeReads(out.slips[i]?.reads));
+  return oldCloud ? { reads: [[out]] } : { reads: blobs.map((_, i) => out.slips[i]?.reads || []), busy: out.busy };
 }
 
 // ───────── 一次拍很多张：待核对清单（存在 meta.photoQueue，只在这台手机）─────────
-// 每张：{ photoId, status: waiting|working|done|failed, raw: Worker 原样结果, error, addedAt }
+// 每张：{ photoId, status: waiting|working|done|failed, raw: 几次读的合起来, error, addedAt }
+// 比较准的模型太忙：{ reads 手上读到的几次, waits 等过几次, after 几点再认 }
 const QKEY = 'photoQueue';
 function editQueue(fn) {
   return db.tx(['meta'], 'readwrite', async (t) => {
@@ -686,7 +688,10 @@ export async function parkDraft(d) {
   await setQueueItem(d.photoId, { draft: d });
   return true;
 }
-export const retryQueue = (photoId) => setQueueItem(photoId, { status: 'waiting', error: null, tries: 0, raw: null, draft: null, bad: 0 });
+export const retryQueue = (photoId) => setQueueItem(photoId, { status: 'waiting', error: null, tries: 0, raw: null, draft: null, bad: 0, reads: null, waits: 0, after: 0 });
+const readDone = (reads) => ({ status: 'done', raw: mergeReads(reads), reads: null, after: 0 });
+// 她说「不等了」：已经读到一次的先拿来用（会请她整张对一下）
+export const useReads = () => editQueue((q) => q.map((x) => (x.status === 'waiting' && x.reads?.length ? { ...x, ...readDone(x.reads) } : x)));
 
 // 还不知道是哪艘船：用全部渔船的鱼名（同名合并、别名合起来）去认，核对时选了船再对应
 async function allBoatItems() {
@@ -704,14 +709,16 @@ async function allBoatItems() {
 // 背景一组组认：一组最多 3 张，同时最多两组
 // 没网、连不上：照片留着排队，不算试过；有网就接着认（App 打开、切回来、网络恢复都会叫 processQueue）
 // 今天的免费次数用完：记住几点恢复，到时候自己接着认
+// 比较准的模型太忙：手上有的先留着，过 1 分钟、再过 3 分钟各再认一次，几次读到的合起来对；还是不行才用手上的（什么都没读到就每 10 分钟再试）
 const PAUSE_KEY = 'ocrPauseUntil';
 export const queuePause = async () => { const t = (await db.getMeta(PAUSE_KEY)) || 0; return t > Date.now() ? t : 0; };
-export const pace = { group: 3, bytes: 800000, jobs: 2, gap: 13000 }; // 几张一组、一组多大；同时几组、至少隔几毫秒（Google 免费版每分钟 5 次）
+export const pace = { group: 3, bytes: 800000, jobs: 2, gap: 13000, waits: [60000, 180000] }; // 几张一组、一组多大；同时几组、至少隔几毫秒（Google 免费版每分钟 5 次）；太忙时隔多久再认
+const due = (x) => x.status === 'waiting' && !(x.after > Date.now());
 let queueBusy = false, lastStart = 0, wake = null, retryTimer = 0;
 const later = (onChange, ms) => { clearTimeout(retryTimer); retryTimer = setTimeout(() => processQueue(onChange), ms); };
 export async function processQueue(onChange, { force = false } = {}) {
   if (!isConfigured()) return;
-  if (force) await db.delMeta(PAUSE_KEY);
+  if (force) { await db.delMeta(PAUSE_KEY); await editQueue((q) => q.map((x) => (x.after ? { ...x, after: 0 } : x))); }
   if (queueBusy) { wake?.(); return; } // 已经在认：叫它看一下有没有新的
   queueBusy = true;
   const jobs = new Set();
@@ -720,7 +727,7 @@ export async function processQueue(onChange, { force = false } = {}) {
     for (;;) {
       const pause = await queuePause();
       if (pause) later(onChange, Math.min(pause - Date.now() + 60000, 3600000));
-      if (!pause && !stop && navigator.onLine && jobs.size < (oldCloud ? 1 : pace.jobs) && (await getQueue()).some((x) => x.status === 'waiting')) {
+      if (!pause && !stop && navigator.onLine && jobs.size < (oldCloud ? 1 : pace.jobs) && (await getQueue()).some(due)) {
         if (!oldCloud) await new Promise((r) => setTimeout(r, Math.max(0, lastStart + pace.gap - Date.now())));
         const group = await takeGroup();
         if (!group.length) continue;
@@ -731,6 +738,8 @@ export async function processQueue(onChange, { force = false } = {}) {
       } else if (jobs.size) await Promise.race([...jobs, new Promise((r) => { wake = r; })]);
       else break;
     }
+    const next = Math.min(...(await getQueue()).filter((x) => x.status === 'waiting' && x.after > Date.now()).map((x) => x.after));
+    if (next < Infinity) later(onChange, next - Date.now() + 100);
   } finally {
     queueBusy = false;
     wake = null;
@@ -741,7 +750,7 @@ async function takeGroup() {
   const out = [];
   let bytes = 0;
   for (const x of await getQueue()) {
-    if (x.status !== 'waiting') continue;
+    if (!due(x)) continue;
     if (out.length >= (oldCloud ? 1 : pace.group) || (out.length && (x.tries || out[0].tries))) break;
     const photo = await db.dbGet('photos', x.photoId), size = photo?.data?.byteLength || 0;
     if (out.length && bytes + size > pace.bytes) break;
@@ -755,7 +764,10 @@ async function takeGroup() {
 // 认一组；回传 true = 先不要再认了（没网、要重新登录、今天次数用完）
 async function readGroup(group, onChange) {
   const back = (x, patch = {}) => setQueueItem(x.photoId, { status: 'waiting', ...patch });
+  const canWait = (x) => (x.waits || 0) < pace.waits.length;
+  const hold = (x, reads) => back(x, { reads, waits: (x.waits || 0) + 1, after: Date.now() + (pace.waits[x.waits || 0] || 600000) });
   const miss = (x, max, error = null) => { // 再试（下次单独认）；试够了就给她手动
+    if (x.reads?.length) return setQueueItem(x.photoId, readDone(x.reads));
     const tries = (x.tries || 0) + 1;
     return tries < max && !error ? back(x, { tries }) : setQueueItem(x.photoId, { status: 'failed', error, tries });
   };
@@ -764,24 +776,26 @@ async function readGroup(group, onChange) {
     const have = group.filter((x) => x.photo?.data);
     for (const x of group) if (!x.photo?.data) { left.delete(x); await miss(x, 1); }
     if (!have.length) return false;
-    const raws = await readSlips(have.map((x) => new Blob([x.photo.data], { type: 'image/jpeg' })), await allBoatItems());
+    const skip = (have[0].reads || []).map((r) => r.by).filter((by) => have.every((x) => x.reads?.some((r) => r.by === by)));
+    const { reads, busy } = await readSlips(have.map((x) => new Blob([x.photo.data], { type: 'image/jpeg' })), await allBoatItems(), skip);
     for (const [i, x] of have.entries()) {
-      const raw = raws[i];
-      if (i >= raws.length) await back(x); // 旧版云端只读了第一张
+      const all = [...(x.reads || []), ...(reads[i] || [])], raw = mergeReads(all);
+      if (i >= reads.length) await back(x); // 旧版云端只读了第一张
+      else if (raw?.turn && !x.turned && (raw.turnSure || x.photo.width > x.photo.height) && !(await hasDraft(x.photoId))) await turnPhoto(x, raw.turn);
+      else if ((!raw || raw.solo) && busy && canWait(x)) await hold(x, all);
       else if (!raw) await miss(x, 2);
-      else if (raw.turn && !x.turned && (raw.turnSure || x.photo.width > x.photo.height) && !(await hasDraft(x.photoId))) await turnPhoto(x, raw.turn);
-      else await setQueueItem(x.photoId, { status: 'done', raw });
+      else await setQueueItem(x.photoId, readDone(all));
       left.delete(x);
     }
   } catch (e) {
     const quota = e.code === 'google_quota' || e.code === 'quota';
     if (quota || e.code === 'login' || e instanceof TypeError) { // 次数用完、连不上：不算试过，全部先排着
       if (quota) await db.setMeta(PAUSE_KEY, quotaBack().at);
-      for (const x of left) await back(x);
+      for (const x of left) await (quota && x.reads?.length ? miss(x, 0) : back(x));
       later(onChange, quota ? 3600000 : 60000);
       return true;
     }
-    for (const x of left) await miss(x, 3, e.userMessage || null); // 有白话原因的不再试
+    for (const x of left) await (e.code === 'busy' && (canWait(x) || !x.reads?.length) ? hold(x, x.reads || null) : miss(x, 3, e.userMessage || null)); // 有白话原因的不再试
   } finally { onChange?.(); }
   return false;
 }
@@ -798,7 +812,7 @@ async function turnPhoto(x, deg) {
   bmp.close?.();
   const blob = await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('转不了'))), 'image/jpeg', 0.9));
   const photoId = await savePhoto({ blob, width: cv.width, height: cv.height, shotAt: x.photo.shotAt });
-  await editQueue((q) => q.map((y) => (y.photoId === x.photoId ? { ...y, photoId, turned: 1, status: 'waiting' } : y)));
+  await editQueue((q) => q.map((y) => (y.photoId === x.photoId ? { ...y, photoId, turned: 1, status: 'waiting', reads: null, after: 0 } : y)));
   await db.updateRow('photos', x.photoId, (p) => { p.deleted = 1; });
 }
 
@@ -830,10 +844,21 @@ export async function toDraft(boat, photoId, ocrLines, meta = {}) {
   // 别行都写了单价、偏偏这行没写：多半是小计或划掉的行，不能悄悄拿以前的价钱算进去
   const priced = ocrLines.filter((o) => o.priceCents != null && !o.struck).length;
   const hists = await Promise.all(ocrLines.map((o) => (o.item ? getPriceAsOf(boat.id, o.item.id, d.date) : null)));
+  // 分等级的鱼（各里①②、大毛中毛）：单上的价钱离这个等级上次的价很远，却跟另一个等级的差不多 → 那个字多半看错了，问她是哪一种
+  const items = await boats.listItems(boat.id), kind = (n) => fishKey(n).split('|')[1];
+  const likeOther = async (o, hist) => {
+    const p = o.priceCents, near = (a, b, part) => Math.abs(a - b) * part <= b;
+    if (!hist || !p || near(p, hist, 4) || (o.also && 'priceCents' in o.also)) return null;
+    for (const item of items) {
+      const h = item.id !== o.item.id && kind(item.name) === kind(o.item.name) && (await getPriceAsOf(boat.id, item.id, d.date))?.priceCents;
+      if (h && near(p, h, 10)) return { item, rawText: item.name };
+    }
+    return null;
+  };
   for (const [i, o] of ocrLines.entries()) {
     const hist = hists[i]?.priceCents ?? null;
     const { priceCents, priceSrc } = receipts.choosePrice(o.priceCents, hist, o.confidence);
-    const item = o.item || { id: null, name: o.rawText || '没认出' }, { fish, ...also } = o.also || {};
+    const item = o.item || { id: null, name: o.rawText || '没认出' }, { fish = await likeOther(o, hist), ...also } = o.also || {};
     if (fish) also.fish = { itemId: fish.item?.id ?? null, itemName: fish.item?.name || cleanFishName(fish.rawText), rawText: fish.rawText };
     d.lines.push(receipts.settle(receipts.makeLine(item, o.qtyMilli, priceCents, {
       rawText: o.rawText || null, ocrItemId: o.item?.id ?? null, confidence: o.confidence, checked: false,

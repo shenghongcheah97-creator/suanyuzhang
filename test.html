@@ -482,6 +482,8 @@ title('两次认字对起来（reads.js）');
   const m4 = reads.mergeReads([R([L('各里②', 68, null, { struck: true })]), R([L('各里②', 68, 5.5)])]);
   check('一次说划掉、一次没说 → 先当没划掉，问她；单价用看得到的那次', [m4.lines[0].struck, m4.lines[0].also], [false, { price: null, struck: true }]);
   check('只有一次读得出来、或两次都是比较会看错的模型 → 记着没有对照', [reads.mergeReads([R(three())]).solo, reads.mergeReads([R([]), R(three())]).solo, reads.mergeReads([R(three(), { strong: false }), R(three(), { strong: false })]).solo, reads.mergeReads([])], [1, 1, 1, null]);
+  const by = (n, strong, qty) => R([L('毛仔', qty, 3.5)], { by: n, strong });
+  check('分几次才读到的：准的先用；同一个模型读两次不算有对照', [reads.mergeReads([by('w', false, 1), by('w2', false, 2), by('h', true, 3)]), reads.mergeReads([by('h', true, 3), by('h', true, 3)])].map((m) => [m.lines[0].qty, m.lines[0].also ?? null, m.solo ?? 0]), [[3, { qty: 1 }, 0], [3, null, 1]]);
   const m5 = reads.mergeReads([R(three(), { date: null, slipNo: '5014', year: 26 }), R(three(), { date: '12/7', slipNo: '5074', year: 2025, turn: 90 })]);
   check('单头：一次没看到就用另一次；两次不一样都留着；照片要不要转，两次说的不一样就不一定', [m5.date, m5.slipNo, m5.also, m5.year, m5.turn, m5.turnSure], ['12/7', '5014', { slipNo: '5074' }, null, 90, false]);
   const m6 = reads.mergeReads([R([L('目力', 11.5, 3.1, { writtenAmount: 35.65 })]), R([L('目力', 11.5, 3.1, { writtenAmount: 85.65 })])]);
@@ -504,6 +506,15 @@ title('两次认字对起来（reads.js）');
   check('鱼名两次是两种鱼 → 两个都留着问', [wild.item.name, wild.also.fish.item.name], ['毛仔', '目空']);
   const typo = ocr.validateOcr({ lines: [L('毛子', 1.5, 3.5, { also: { name: { rawText: '毛仔', matchedItemName: null } } })] }, its)[0];
   check('一次写的就是认得的鱼、另一次没有配到 → 记号不同才问', [typo.item?.name, !!typo.also?.fish], ['毛仔', true]);
+
+  // 圈里的 ② 两个模型都看成 ①：价钱对不上 ①、却跟 ② 差不多
+  const gb = await boats.addBoat('等级船'); for (const n of ['各里①', '各里②', '目力']) await boats.addItem(gb.id, n);
+  const gs = await boats.listItems(gb.id), of = (n) => gs.find((i) => i.name === n);
+  await save(gb, '2026-07-01', [[of('各里①'), '1', '10.00'], [of('各里②'), '1', '5.50'], [of('目力'), '1', '5.00']]);
+  const grade = async (name, price, x = {}) => (await ocr.toDraft(gb, null, ocr.validateOcr({ lines: [L(name, 1.5, price, x)] }, gs), { date: '2026-07-24' })).lines[0];
+  const g1 = await grade('各里①', 5), gAsk = receipts.lineIssues(g1).filter((x) => x.level === 'strong');
+  check('单上读到各里① 5.00：① 上次 10.00、② 上次 5.50 → 问是哪一种', [gAsk.map((x) => x.text), gAsk[0]?.fixes.map((f) => f.label)], [['鱼名看成「各里①」或「各里②」，单上写哪个？'], ['各里①', '各里②']]);
+  check('价钱跟自己上次差不多、没有别的等级像、别种鱼刚好同价、单价两次不一样 → 都不多问', [(await grade('各里①', 9)).also ?? null, (await grade('各里①', 7)).also ?? null, (await grade('目力', 10)).also ?? null, (await grade('各里①', 5.5, { also: { price: 10 } })).also ?? null], [null, null, null, null]);
 }
 
 title('整批：单号、日期、一次存');
@@ -816,7 +827,8 @@ try {
   const fb = await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,spare' });
   check('第一个模型太忙 → 自动换第二个', [fb.status, seen.url.includes('/spare:')], [200, true]);
   geminiReply = () => new Response('{}', { status: 503 });
-  check('全部模型都太忙 → 502', (await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,busy2' })).status, 502);
+  const allBusy = await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,busy2' });
+  check('全部模型都太忙 → 说是忙，不说认不出', [allBusy.status, (await allBusy.json()).error], [503, 'busy']);
 
   // 新的手机：几张照片一起送，两个模型同时各读一次
   const three = { ...goodBody, more: ['QUJE', 'QUJF'] }, asked = [], P = (photo, qty) => ({ photo, slipNo: String(photo), date: '3/7/26', lines: [{ row: 1, raw: '毛仔', name: '毛仔', qty, price: '3.50', conf: 'high', box: [100, 500, 130, 640] }] });
@@ -830,12 +842,18 @@ try {
   reply({ a: 503, b: says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3')), c: says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3')) });
   check('一个太忙 → 后备的补上，还是有两次；后备的记着比较会看错', (await (await ask3('a,b|c')).json()).slips[0].reads.map((r) => r.strong), [true, false]);
   reply({ a: 503, b: says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3')), c: 503 });
-  check('只剩一个读得到 → 只有一次，照样给', (await (await ask3('a,b|c')).json()).slips.map((s) => s.reads.length), [1, 1, 1]);
+  const one = await (await ask3('a,b|c')).json();
+  check('只剩一个读得到 → 只有一次，照样给；比较准的 a 只是太忙 → busy', [one.slips.map((s) => s.reads.map((r) => r.by).join()), one.busy], [['b', 'b', 'b'], true]);
+  const all3 = says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3'));
+  const busyOf = async (by, skip = []) => { reply(by); return (await (await call({ ...three, skip }, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'a,b|c' })).json()).busy; };
+  check('busy：两个准的都忙、只有会看错的读到 → 是；有两次可以对 → 不是；a 今天用完、不是忙 → 不是（等也没有用）', [await busyOf({ a: 503, b: 503, c: all3 }), await busyOf({ a: 503, b: all3, c: all3 }), await busyOf({ a: 429, b: all3, c: 503 })], [true, false, false]);
+  await busyOf({ a: all3, b: all3, c: all3 }, ['b']);
+  check('手机说 b 已经读过 → 不再问 b', asked.sort(), ['a', 'c']);
   reply({ a: 429, b: 429, c: 404 });
   const q3 = await ask3('a,b|c'), jq = await q3.json();
   check('Google 今天的次数都用完了 → 讲清楚，不说认不出', [q3.status, jq.error, /用完/.test(jq.message)], [429, 'google_quota', true]);
   reply({ a: 429, b: 503, c: 503 });
-  check('有的用完、有的只是忙 → 是忙，等一下再试', [(await ask3('a,b|c')).status], [502]);
+  check('有的用完、有的只是忙 → 是忙，等一下再试', [(await ask3('a,b|c')).status], [503]);
   check('一次最多 3 张', (await call({ ...goodBody, more: ['QUJE', 'QUJF', 'QUJG'] })).status, 400);
   check('模型清单：前面是准的、| 后面是后备，冒号后面是想多久', worker.modelList('a:low, b:minimal|c'), [{ name: 'a', think: 'low', strong: true }, { name: 'b', think: 'minimal', strong: true }, { name: 'c', think: 'low', strong: false }]);
   check('单上的日期各种写法', ['17/11', '17-11-26', '17.11.2026', ' 3 / 7 / 26 ', '32/1', '5/13/26', '昨天', null].map((v) => Object.values(worker.slipDate(v))), [['17/11', null], ['17/11', 2026], ['17/11', 2026], ['3/7', 2026], [null, null], [null, null], [null, null], [null, null]]);
@@ -848,7 +866,7 @@ try {
   geminiReply = { candidates: [] };
   check('Gemini 没有内容 → 502', (await call(goodBody)).status, 502);
   geminiReply = 'not json at all';
-  check('Gemini 回的不是 JSON → 502', (await call(goodBody)).status, 502);
+  check('Gemini 回的不是 JSON（中间的机器出错）→ 当成忙，等一下再送', (await call(goodBody)).status, 503);
   check('没设 key → 500，不会乱跑', (await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_API_KEY: '' })).status, 500);
 } finally {
   window.fetch = realFetch;

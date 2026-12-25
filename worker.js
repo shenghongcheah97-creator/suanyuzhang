@@ -167,8 +167,8 @@ export default {
         if (kind) await noteProblem(env, fam, kind, false, now).catch(() => {});
         throw e;
       }
-      // 只有云端这边的错才算坏掉；成功才算好了（照片 404 没这张、409 还没同步、429 次数用完：都不动记录）
-      const bad = status >= 500 || (kind === 'sync' && status === 400);
+      // 只有云端这边的错才算坏掉；成功才算好了（照片 404 没这张、409 还没同步、429 次数用完、Google 太忙：都不动记录）
+      const bad = (status >= 500 && out.error !== 'busy') || (kind === 'sync' && status === 400);
       if (kind && (bad || status === 200)) await noteProblem(env, fam, kind, !bad, now).catch(() => {});
       return json(out, status);
     } catch {
@@ -899,13 +899,13 @@ async function ocrRoute(env, body, fam, now) {
     ON CONFLICT (family_hash, day) DO UPDATE SET count = count + ?3 RETURNING count`).bind(fam, day, input.images.length).first('count');
   if (used > OCR_PER_DAY) return [429, { error: 'quota', message: `今天的拍照识别次数用完了（每天 ${OCR_PER_DAY} 张），请先用手动输入，明天再拍` }];
   try {
-    const reads = await readSlips(env, input);
+    const { reads, busy } = await readSlips(env, input);
     if (!input.many) return [200, reads[0].slips[0]]; // 旧版手机：一张照片、一次读的结果
-    return [200, { slips: input.images.map((_, i) => ({ reads: reads.filter((r) => r.slips[i]).map((r) => ({ strong: r.strong, ...r.slips[i] })) })) }];
+    return [200, { busy, slips: input.images.map((_, i) => ({ reads: reads.filter((r) => r.slips[i]).map((r) => ({ by: r.by, strong: r.strong, ...r.slips[i] })) })) }];
   } catch (e) {
     // Google 免费版每个模型每天有次数（马来西亚下午 3、4 点重新算）；全部用完要讲清楚，不要只说认不出
     if (e.quota) return [429, { error: 'google_quota', message: `今天的拍照识别次数用完了，请先手动输入。${new Date(now + 8 * 3600000).getUTCHours() < 16 ? '今天' : '明天'}下午 4 点左右会恢复。` }];
-    return [502, { error: 'ocr_failed' }];
+    return e.busy ? [503, { error: 'busy' }] : [502, { error: 'ocr_failed' }]; // busy：手机等一下再送来
   }
 }
 
@@ -1039,7 +1039,7 @@ async function photoGetRoute(env, body, fam) {
 const isName = (s) => typeof s === 'string' && s.trim().length > 0 && s.length <= 20;
 
 // 请求格式检查：照片（第一张在 image，其他在 more）、候选鱼名清单
-// many：新版手机才会送 more（只有一张也送空的），回答两次读的结果；旧版只要一次
+// many：新版手机才会送 more（只有一张也送空的），回答两次读的结果；旧版只要一次。skip：这几张已经读过的模型，不用再问
 export function checkInput(b) {
   if (!b || typeof b !== 'object') return null;
   if (b.mime !== 'image/jpeg') return null;
@@ -1053,7 +1053,7 @@ export function checkInput(b) {
     if (aliases.length > 30 || !aliases.every(isName)) return null;
     candidates.push({ name: c.name.trim(), aliases: aliases.map((a) => a.trim()) });
   }
-  return { images, many, candidates };
+  return { images, many, candidates, skip: Array.isArray(b.skip) ? b.skip.filter((s) => typeof s === 'string').slice(0, 10) : [] };
 }
 
 // 2026-12 用 21 张真单一句句试出来的写法。最有用的三条：
@@ -1123,9 +1123,10 @@ export function modelList(text) {
 }
 
 // 两个模型同时各读一次：同一格两个都看错、又错成一样的，很少（21 张真单 200 多行只有 1 行），手机把两次不一样的格子拿来问她。
-// 太忙、停用、次数用完、等太久、回的东西不对，都换清单上的下一个。回传 [{ strong, slips: [每张照片] }]，最少一次
+// 太忙、停用、次数用完、等太久、回的东西不对，都换清单上的下一个。回传 { reads: [{ by 哪个模型, strong, slips: [每张照片] }]（最少一次）, busy }
+// busy：没有两次可以对（或都是会看错的模型读的），而比较准的只是太忙 → 手机过一两分钟再送来，会比较准
 async function readSlips(env, input) {
-  const models = modelList(env.GEMINI_MODEL), reads = [], stop = new AbortController();
+  const models = modelList(env.GEMINI_MODEL).filter((m) => !input.skip.includes(m.name)), reads = [], stop = new AbortController();
   const end = Date.now() + (input.many ? READ_TIMEOUT : READ_OLD);
   // 三张照片约 1 MB，Cloudflare 免费版一次请求自己只能算约 10 毫秒：文字排成 JSON，照片直接接上去（检查过只有 base64 的字，不用再排）
   const text = JSON.stringify({ systemInstruction: { parts: [{ text: buildPrompt(input.candidates) }] }, contents: [{ role: 'user', parts: input.images.flatMap((x, i) => [{ text: `第 ${i + 1} 张照片：` }, { inlineData: { mimeType: 'image/jpeg', data: '' } }]) }] });
@@ -1141,21 +1142,27 @@ async function readSlips(env, input) {
         body: new Blob([...bits, ',"generationConfig":', JSON.stringify({ temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA, thinkingConfig: { thinkingLevel: m.think } }), '}']),
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(left)]),
       });
-      if (!res.ok) { if (res.status === 429 && /PerDay/.test(await res.text())) usedUp++; else if (res.status === 404) gone++; return null; }
+      if (!res.ok) {
+        if (res.status === 429 && /PerDay/.test(await res.text())) usedUp++; else if (res.status === 404) gone++; else return null; // 太忙
+        m.over = true; // 今天用完、停用：等一下再问也没有用
+        return null;
+      }
       const data = await res.json();
+      m.over = true; // 答过了
       return cleanSlips(JSON.parse(data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('')), input.candidates, input.images.length);
     } catch { return null; }
   };
   const reader = async () => {
     while (next < models.length && !stop.signal.aborted && end - Date.now() > 1000) {
       const no = next++, slips = await ask(models[no]);
-      if (slips) { reads.push({ no, strong: models[no].strong, slips }); return hit(); }
+      if (slips) { reads.push({ no, by: models[no].name, strong: models[no].strong, slips }); return hit(); }
     }
   };
   await Promise.race([Promise.all([reader(), reader()]), first.then(() => new Promise((r) => setTimeout(r, input.many ? READ_MORE : 0)))]);
   stop.abort();
-  if (!reads.length) throw Object.assign(new Error('gemini busy'), { quota: usedUp > 0 && usedUp + gone === models.length });
-  return reads.sort((a, b) => a.no - b.no); // 清单上排前面的（比较准的）先
+  const left = models.filter((m) => !m.over);
+  if (!reads.length) throw Object.assign(new Error('gemini busy'), { quota: usedUp > 0 && usedUp + gone === models.length, busy: left.length > 0 });
+  return { reads: reads.sort((a, b) => a.no - b.no), busy: left.some((m) => m.strong) && !(reads.length > 1 && reads.some((r) => r.strong)) }; // 清单上排前面的（比较准的）先
 }
 
 // ───────── 第一道校验 ─────────
