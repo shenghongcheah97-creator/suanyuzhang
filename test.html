@@ -32,6 +32,7 @@ import * as reads from './reads.js';
 import * as worker from './worker.js';
 import * as sky from './sky.js';
 import * as voice from './voice.js';
+import { linkNames } from './slip.js';
 import { pdfOf } from './pics.js';
 const todayStr = calc.todayStr();
 
@@ -628,7 +629,9 @@ title('鱼名：抄给别艘、合起来、很像的先问');
   check('抄鱼名：已经有的不重复', [await boats.copyItems(c1.id, c2.id), (await boats.listItems(c2.id)).map((i) => i.name)], [1, ['目空', '目孔']]);
   await save(c1, '2026-03-01', [[a1, '1', '1.00']]);
   const m1 = await save(c1, '2026-03-02', [[a2, '2', '1.30']]);
+  const wait = { boatId: a2.boatId, lines: [{ itemId: a2.id, itemName: a2.name, qtyMilli: 5000, priceCents: 200 }] }; // 还没存、等着核对的单
   const u = await boats.mergeItems(a2.id, a1.id);
+  check('两个鱼名合起来：等着核对的单也跟着换，数字不动', [await linkNames(wait), wait.lines[0], await linkNames(wait)], [true, { itemId: a1.id, itemName: a1.name, qtyMilli: 5000, priceCents: 200 }, false]);
   check('合起来：旧单、价钱、别名都归到一个', [(await receipts.getReceipt(m1.id)).lines[0].itemName, await asOf(a1, '2026-03-02', c1), (await boats.getItem(a1.id)).aliases.map((x) => x.text), (await boats.listItems(c1.id)).map((i) => i.usageCount)], ['目空', 130, ['目孔', '日孔'], [2]]);
   await boats.undoMergeItems(u);
   check('撤销合并：完全还原', [(await receipts.getReceipt(m1.id)).lines[0].itemName, await asOf(a1, '2026-03-02', c1), await asOf(a2, '2026-03-02', c1), (await boats.getItem(a1.id)).aliases], ['目孔', 100, 130, []]);

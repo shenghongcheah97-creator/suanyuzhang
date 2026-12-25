@@ -157,11 +157,17 @@ export async function addFish(boatId, name) {
 const newName = (raw) => ocr.cleanFishName(raw).replace(/助/g, '目力');
 // 这一行的鱼名还没有记过，要新增
 export const unnamed = (l) => !l.aside && !l.itemId && !l.also?.fish && !!newName(l.rawText);
-// 别张单刚刚加过的鱼名：这张也写一样的就接上
+// 等着核对的单跟着鱼名走：别张单刚加过、这张也写一样的就接上；鱼名改了、合到别的鱼去了，也跟着换（钱不动）。有换回传 true
 export async function linkNames(d) {
-  if (!d.lines.some(unnamed)) return;
-  const items = await boats.listItems(d.boatId);
-  for (const l of d.lines) { const it = unnamed(l) && boats.findItemByText(items, newName(l.rawText)); if (it) await setFish([d], l, it, { quiet: true }); }
+  const items = await boats.listItems(d.boatId, { includeInactive: true }), active = items.filter((i) => i.active);
+  let hit = false;
+  for (const l of d.lines) {
+    const it = l.itemId ? items.find((i) => i.id === l.itemId) || boats.findItemByText(items, l.itemName) : unnamed(l) && boats.findItemByText(active, newName(l.rawText));
+    if (!it || (it.id === l.itemId && it.name === l.itemName)) continue;
+    if (l.itemId) Object.assign(l, { itemId: it.id, itemName: it.name }); else await setFish([d], l, it, { quiet: true });
+    hit = true;
+  }
+  return hit;
 }
 // 让她选是哪条鱼；单上写的字可以一按就新增。回传 鱼 / 'delete'（删掉这一行）/ null（取消）
 async function chooseItem(boatId, rawText = '', { canDelete = false, from = '单上写', pic = null } = {}) {

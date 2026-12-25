@@ -44,7 +44,8 @@ export async function pageBatch(show) {
     strangers = new Map();
     for (const q of queue) {
       if (slips.has(q.photoId)) continue;
-      if (q.draft) { await linkNames(q.draft); put(q, q.draft); continue; }
+      if (q.draft?.source === 'photo' && q.raw && (await db.dbGet('boats', q.draft.boatId))?.deleted) q.draft = null; // 那艘船删掉了：重新认船，认不出就问她
+      if (q.draft) { if (await linkNames(q.draft)) dirty.add(q.draft); put(q, q.draft); continue; }
       if (!build || !forHer(q) || q.bad) continue;
       const meta = ocr.slipMeta(q.raw), boat = await knownBoat(meta), key = meta.boat || q.photoId;
       if (!boat) { strangers.set(key, { text: meta.boat, qs: [...(strangers.get(key)?.qs || []), q] }); continue; }

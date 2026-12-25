@@ -30,20 +30,21 @@ export async function pickAlbum() {
   if (!ocr.isAvailable()) return alertDialog('拍照认字还没设定好，请先用「手动输入」。');
   addPhotos(await pickFiles('image/*'));
 }
+const isFull = (e) => e?.name === 'QuotaExceededError';
 // 一张张存，哪张坏了就跳过，别张照样存；最后说清楚有几张没存到
 export async function addPhotos(files) {
   if (!files.length) return;
   const note = h('p', { class: 'big-text' });
   const close = openLayer([h('div', { class: 'spinner' }), note], { keep: true });
-  let bad = 0;
+  let bad = 0, full = false; // full：手机空间满了。不要叫她重拍，再拍也存不进去
   for (let i = 0; i < files.length; i++) {
     note.textContent = files.length > 1 ? `正在存照片… ${i + 1} / ${files.length}` : '正在存照片…';
-    try { await ocr.addToQueue(await ocr.savePhoto(await ocr.compressImage(files[i]))); } catch (e) { console.error(e); bad += 1; }
+    try { await ocr.addToQueue(await ocr.savePhoto(await ocr.compressImage(files[i]))); } catch (e) { console.error(e); bad += 1; full ||= isFull(e); }
     if (i % ocr.pace.group === ocr.pace.group - 1) ocr.processQueue(onQueueChange); // 存好一组就先去认，不用等全部存完
   }
   close();
   ocr.processQueue(onQueueChange);
-  if (bad) await alertDialog(bad === files.length ? '照片打不开，没有存到。请重新拍，或选别的照片。' : `有 ${bad} 张照片打不开，没有存到；其他 ${files.length - bad} 张存好了。`);
+  if (bad) await alertDialog(full ? `手机空间不够了，有 ${bad} 张照片没有存到。请清理一些照片或文件，再放一次。` : bad === files.length ? '照片打不开，没有存到。请重新拍，或选别的照片。' : `有 ${bad} 张照片打不开，没有存到；其他 ${files.length - bad} 张存好了。`);
   if (bad < files.length) startBatch(); else redraw();
 }
 
@@ -84,7 +85,7 @@ async function burstCamera(fallback) {
         ocr.processQueue(onQueueChange);
       } catch (e) {
         count -= 1;
-        countEl.textContent = `这张没存好，请再拍一次（已经拍了 ${count} 张）`;
+        countEl.textContent = isFull(e) ? `手机空间不够了，这张没有存到（已经拍了 ${count} 张）` : `这张没存好，请再拍一次（已经拍了 ${count} 张）`;
       }
     });
   };
