@@ -28,6 +28,7 @@ import * as receipts from './receipts.js';
 import * as sync from './sync.js';
 import { ZipWriter, readZip } from './zip.js';
 import * as ocr from './ocr.js';
+import * as reads from './reads.js';
 import * as worker from './worker.js';
 import * as sky from './sky.js';
 import * as voice from './voice.js';
@@ -452,10 +453,99 @@ title('小计：先写总重、下面再分等级写（真单 5022 的写法）'
   // 船家整行划掉的（真单 5012 第 2、3 行）：列出来给她看，不算钱；划掉的数字也不拿来凑小计
   const struckLines = [{ ...P('A目力', 31.5, 3.1), struck: true }, { ...P('石仔', 5, 2), struck: false }, P('B目力', 76, 2.9)];
   const sk = await ocr.toDraft(subBoat, null, ocr.validateOcr({ lines: struckLines }, its), { date: '2026-07-25' });
-  check('单上划掉的行 → 不算钱，核对时讲一声，一按就能算回去', [sk.lines.map((l) => l.aside || 0), calc.sumTotal(sk.lines), receipts.lineIssues(sk.lines[0]).map((x) => x.fixes[0].label)], [[1, 0, 0], 1000 + 22040, ['要算进去']]);
-  receipts.patchLine(sk.lines[0], receipts.lineIssues(sk.lines[0])[0].fixes[0].patch);
+  check('单上划掉的行 → 不算钱，只写一句灰字，不用她答', [sk.lines.map((l) => l.aside || 0), calc.sumTotal(sk.lines), receipts.lineIssues(sk.lines[0]).map((x) => [x.level, x.text])], [[1, 0, 0], 1000 + 22040, [['weak', '划掉的，没有算']]]);
+  receipts.patchLine(sk.lines[0], { aside: 0, autoAside: null, struck: 0 }); // 她点那一行，说要算
   check('说要算 → 算进去，也不再说它划掉了', [calc.sumTotal(sk.lines), sk.lines[0].struck, receipts.lineIssues(sk.lines[0]).some((x) => x.cell === 'row')], [1000 + 22040 + 9765, 0, false]);
-  check('平常的单不会乱找小计', receipts.findSubtotals([L('目力', 15500, 750), L('目力', 8000, 300), L('目空', 7500, 130), L('甘文', 3000, null)]), []);
+  check('单价清楚、可是下面每一行都是同一种鱼，刚好加起来 → 也问', receipts.findSubtotals([L('目力', 15500, 750), L('目力', 8000, 300), L('目空', 7500, 130), L('甘文', 3000, null)]), [{ i: 0, parts: [1, 2], fix: null, sure: false }]);
+  check('平常的单，碰巧加起来一样 → 不吵', receipts.findSubtotals([L('毛仔', 2800, 360), L('目空', 1700, 130), L('利仔', 1100, 200), L('甘文', 3000, null)]), []);
+}
+
+title('两次认字对起来（reads.js）');
+{
+  const same = (a, b) => reads.fishKey(a) === reads.fishKey(b);
+  check('同一种鱼的写法：括号、前后、只数、圈字母、写得近像「助」的目力', [same('双牙(大)', '(大)双牙'), same('午鱼(6只)', '午鱼'), same('Ⓐ目力', 'A目力'), same('大助', '大目力'), same('古古', '咕咕')], Array(5).fill(true));
+  check('大小、等级不同 → 不是同一种', [same('A目力', 'B目力'), same('各里①', '各里②'), same('大板', '中板'), same('毛仔', '毛鱼')], Array(4).fill(false));
+  const L = (rawText, qty, price, x = {}) => ({ rawText, matchedItemName: null, qty, price, confidence: 'high', dot: !Number.isInteger(qty), row: null, box: null, parts: null, writtenAmount: null, struck: false, ...x });
+  const R = (lines, x = {}) => ({ strong: true, lines, slipNo: '5014', date: '12/7', year: 2026, boat: '8888', turn: 0, ...x });
+  const three = () => [L('毛仔', 1.5, 3.5), L('目空', 4.2, 1.3), L('利仔', 1, 1.8, { dot: true })];
+  const m1 = reads.mergeReads([R(three()), R(three())]);
+  check('两次一样 → 没有要问的', [m1.lines.some((l) => l.also), m1.also ?? null, m1.solo ?? 0], [false, null, 0]);
+  const m2 = reads.mergeReads([R([L('毛仔', 1.5, 3.5), L('目空', 4, 1.3), L('利仔', 1, 1.8)]), R(three())]);
+  check('一次 4、一次 4.2 → 先用有小数的，另一个留着给她选', [m2.lines[1].qty, m2.lines[1].also], [4.2, { qty: 4 }]);
+  const m3 = reads.mergeReads([R(three()), R([L('毛仔', 1.5, 3.5), L('利仔', 1, 1.8)])]);
+  check('一次漏了中间一行 → 那行标出来，下面的不会错开', m3.lines.map((l) => [l.rawText, l.qty, !!l.also?.only]), [['毛仔', 1.5, false], ['目空', 4.2, true], ['利仔', 1, false]]);
+  const m4 = reads.mergeReads([R([L('各里②', 68, null, { struck: true })]), R([L('各里②', 68, 5.5)])]);
+  check('一次说划掉、一次没说 → 先当没划掉，问她；单价用看得到的那次', [m4.lines[0].struck, m4.lines[0].also], [false, { price: null, struck: true }]);
+  check('只有一次读得出来、或两次都是比较会看错的模型 → 记着没有对照', [reads.mergeReads([R(three())]).solo, reads.mergeReads([R([]), R(three())]).solo, reads.mergeReads([R(three(), { strong: false }), R(three(), { strong: false })]).solo, reads.mergeReads([])], [1, 1, 1, null]);
+  const m5 = reads.mergeReads([R(three(), { date: null, slipNo: '5014', year: 26 }), R(three(), { date: '12/7', slipNo: '5074', year: 2025, turn: 90 })]);
+  check('单头：一次没看到就用另一次；两次不一样都留着；照片要不要转，两次说的不一样就不一定', [m5.date, m5.slipNo, m5.also, m5.year, m5.turn, m5.turnSure], ['12/7', '5014', { slipNo: '5074' }, null, 90, false]);
+  const m6 = reads.mergeReads([R([L('目力', 11.5, 3.1, { writtenAmount: 35.65 })]), R([L('目力', 11.5, 3.1, { writtenAmount: 85.65 })])]);
+  check('船家写的金额两次不一样 → 信跟数量 × 单价对得上的', m6.lines[0].writtenAmount, 35.65);
+
+  // 到了手机：变成一题两个按钮；答了就不再问
+  const tb = await boats.addBoat('两次船'); for (const n of ['毛仔', '目空', '利仔']) await boats.addItem(tb.id, n);
+  const its = await boats.listItems(tb.id), [tm, tk] = ['毛仔', '目空'].map((n) => its.find((i) => i.name === n));
+  await save(tb, '2026-07-01', [[tm, '1', '3.50'], [tk, '1', '1.30']]);
+  const d2 = await ocr.toDraft(tb, null, ocr.validateOcr(m2, its), ocr.slipMeta(m2, '2026-12-03')), ask = receipts.lineIssues(d2.lines[1]);
+  check('公斤两次不一样 → 两个都给她选', [ask.map((x) => [x.cell, x.text]), ask[0].fixes.map((f) => f.label)], [[['qty', '公斤看成 4.2 或 4，单上写哪个？']], ['4.2', '4']]);
+  receipts.patchLine(d2.lines[1], ask[0].fixes[1].patch); receipts.answered(d2.lines[1], ask[0]);
+  check('选了 4 → 金额跟着变，不再问', [d2.lines[1].qtyMilli, d2.lines[1].amountCents, receipts.lineIssues(d2.lines[1]).filter((x) => x.level !== 'weak')], [4000, 520, []]);
+  const m7 = reads.mergeReads([R([L('毛仔', 1.5, 3.6), L('目空', 4.2, 1.3)]), R([L('毛仔', 1.5, 3.5), L('目空', 4.2, 1.3)])]);
+  const d7 = await ocr.toDraft(tb, null, ocr.validateOcr(m7, its), ocr.slipMeta(m7, '2026-12-03'));
+  check('单价 3.60 或 3.50，刚好上次就是 3.50 → 用 3.50，不用问', [d7.lines[0].priceCents, receipts.lineIssues(d7.lines[0]).length, d7.lines[0].also ?? null], [350, 0, null]);
+  const d3 = await ocr.toDraft(tb, null, ocr.validateOcr(m3, its), ocr.slipMeta(m3, '2026-12-03'));
+  check('只有一次看到的那行 → 问她单上有没有', receipts.lineIssues(d3.lines[1]).filter((x) => x.level === 'strong').map((x) => [x.cell, x.fixes[0].label, x.yes]), [['row', '没有，拿掉', '有，要算']]);
+  const wild = ocr.validateOcr({ lines: [L('毛仔', 1.5, 3.5, { also: { name: { rawText: '目空', matchedItemName: null } } })] }, its)[0];
+  check('鱼名两次是两种鱼 → 两个都留着问', [wild.item.name, wild.also.fish.item.name], ['毛仔', '目空']);
+  const typo = ocr.validateOcr({ lines: [L('毛子', 1.5, 3.5, { also: { name: { rawText: '毛仔', matchedItemName: null } } })] }, its)[0];
+  check('一次写的就是认得的鱼、另一次没有配到 → 记号不同才问', [typo.item?.name, !!typo.also?.fish], ['毛仔', true]);
+}
+
+title('整批：单号、日期、一次存');
+{
+  const b = await boats.addBoat('整批船'), it = await boats.addItem(b.id, '目力');
+  await save(b, '2026-07-04', [[it, '10', '3.00']], '5010'); await save(b, '2026-07-12', [[it, '10', '3.00']], '5014');
+  check('缺了哪几号：同一批里有的不算缺', [await receipts.missingNosBefore(b.id, '5014'), await receipts.missingNosBefore(b.id, '5014', ['5011', '5013'])], [['5011', '5012', '5013'], []]);
+  check('认不出的那张多半是中间缺的那一号；没有缺就是下一号', [await receipts.likelyNo(b.id, ['5011', '5013']), await receipts.likelyNo(b.id, ['5011', '5012', '5013'])], ['5012', '5015']);
+  await save(b, '2026-07-13', [[it, '10', '3.00']], '5015');
+  check('单号差很远 → 提醒；同一批有别张也在那附近 → 是换新单簿，不吵', [await receipts.farNo(b.id, '6014'), await receipts.farNo(b.id, '6014', ['6013'])], ['5015', null]);
+  const D = (no, date, sure = false) => ({ no, date, sure });
+  check('日期：单号越大日子越后；跟大家合不起来的那张挑出来', [...receipts.oddDates([D('1', '2026-07-01'), D('2', '2026-07-02'), D('3', '2026-02-03'), D('4', '2026-07-04')])], ['3']);
+  check('存好的日期不会被当成错的', [...receipts.oddDates([D('1', '2026-07-01', true), D('2', '2026-06-02'), D('3', '2026-06-03')])], ['2', '3']);
+  const slip = async (no, date, qty, price) => Object.assign(await receipts.newDraft(b, 'photo'), { no, date, lines: [receipts.makeLine(it, qty, price)] });
+  const all = async () => (await db.receiptsOfBoat(b.id)).filter((r) => !r.deleted).length, n0 = await all();
+  const tryAll = async (ds, opt) => { try { return (await receipts.commitMany(ds, opt)).length; } catch (e) { return e.constructor.name; } };
+  check('同一批两张同一个单号 → 一张都不存', [await tryAll([await slip('5012', '2026-07-09', 1000, 300), await slip('5012', '2026-07-09', 2000, 300)]), await all()], ['DuplicateNoError', n0]);
+  check('有一张跟存过的同号 → 一张都不存', [await tryAll([await slip('5011', '2026-07-08', 1000, 300), await slip('5014', '2026-07-12', 2000, 300)]), await all()], ['DuplicateNoError', n0]);
+  await boats.setMonthSettled(b.id, '2026-07', true, { total: 9000, count: 3 });
+  const two = [await slip('5012', '2026-07-09', 1000, 350), await slip('5011', '2026-07-08', 2000, 320)];
+  check('那个月结清了 → 先问，一张都不存', [await tryAll(two), await all()], ['SettledError', n0]);
+  check('她说还是要改 → 两张一起存', [await tryAll(two, { reopen: true }), await all()], [2, n0 + 2]);
+  check('价钱照日期排，不照存的先后', [await asOf(it, '2026-07-08', b), await asOf(it, '2026-07-09', b), await asOf(it, '2026-07-12', b)], [320, 350, 300]);
+}
+
+title('照片上找格子：画一张单来量');
+{
+  // 960 × 1280 的单：18 行，每行 40 点高，第一行从 300 开始；写了第 wrote 行
+  const TOP = 300, HI = 40, draw = (wrote) => {
+    const cv = document.createElement('canvas'), g = cv.getContext('2d'); [cv.width, cv.height] = [960, 1280];
+    g.fillStyle = '#ece8e2'; g.fillRect(0, 0, 960, 1280); g.strokeStyle = '#a04848'; g.lineWidth = 2;
+    const line = (x0, y0, x1, y1) => { g.beginPath(); g.moveTo(x0, y0); g.lineTo(x1, y1); g.stroke(); };
+    line(60, TOP - 50, 920, TOP - 50); for (let r = 0; r <= 18; r++) line(60, TOP + r * HI, 920, TOP + r * HI);
+    for (const x of [60, 100, 540, 640, 740, 920]) line(x, TOP - 50, x, TOP + 18 * HI);
+    line(740, TOP + 18 * HI, 740, TOP + 19.3 * HI); line(920, TOP + 18 * HI, 920, TOP + 19.3 * HI); line(740, TOP + 19.3 * HI, 920, TOP + 19.3 * HI); // 总计的格子
+    g.fillStyle = '#1c2a66'; g.font = '600 27px sans-serif'; for (const r of wrote) { const y = TOP + r * HI - 10; g.fillText('毛仔', 120, y); g.fillText('12.4', 556, y); g.fillText('3.50', 656, y); }
+    return new Promise((r) => cv.toBlob(r, 'image/jpeg', 0.9));
+  };
+  const Y = (y) => Math.round(y / 1.28), box = (r, off = 0) => [Y(TOP + (r - 1 + off) * HI + 6), 575, Y(TOP + (r + off) * HI - 4), 745];
+  const fit = async (wrote, rows, off = () => 0, at = rows) => ocr.fitRows(await draw(wrote), { rows, boxes: at.map((r, i) => box(r, off(i))), amountCol: [771, 958], qtyCol: [563, 667], totalBox: [Y(TOP + 18 * HI) - 6, 771, Y(TOP + 19.3 * HI) + 9, 958] });
+  const right = (g, rows) => rows.every((r) => Math.abs(g.rows[r - 1][0] - (TOP + (r - 1) * HI) / 1.28) < 4 && Math.abs(g.rows[r - 1][2] - (TOP + r * HI) / 1.28) < 4 && Math.abs(g.rows[r - 1][1] - 771) < 6);
+  const seven = [1, 2, 3, 4, 5, 6, 7], g1 = await fit(seven, seven), g2 = await fit(seven, seven, (i) => i * 0.12), g3 = await fit([1, 2, 3, 5, 6], [1, 2, 3, 5, 6]);
+  check('每一行的格子都对，总计的格子也对', [!!g1 && right(g1, seven), !!g1 && Math.abs(g1.total[0] - Y(TOP + 18 * HI)) < 5 && Math.abs(g1.total[2] - Y(TOP + 19.3 * HI)) < 5], [true, true]);
+  check('识别给的位置越往下越偏（最后差 0.7 行）→ 照印的线拉回来', !!g2 && right(g2, seven), true);
+  check('中间空一行 → 照样对', !!g3 && right(g3, [1, 2, 3, 5, 6]), true);
+  check('最后一行漏读了 → 不能确定，不写在照片上', await fit([...seven, 8], seven), null);
+  check('中间空一行、行号却没有跳 → 不能确定', await fit([1, 2, 3, 5, 6], [1, 2, 3, 4, 5], () => 0, [1, 2, 3, 5, 6]), null);
 }
 
 title('结清了的月份不能悄悄变');
@@ -678,12 +768,13 @@ const fakeReq = (body, origin, method, path) => ({
   text: async () => (typeof body === 'string' ? body : JSON.stringify(body)),
 });
 const call = (body, origin = 'https://ok.example', method = 'POST', path = '/ocr', e = env) => worker.default.fetch(fakeReq(body, origin, method, path), e);
-const SCHEMA_HAS_PRICE = (b) => b.generationConfig.responseSchema.properties.lines.items.required.includes('price');
+const ONE_SLIP = (b) => b.generationConfig.responseSchema.properties.slips.items.properties; // 要 Gemini 照什么格式回
+const says = (...slips) => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ slips }) }] } }] });
 const realFetch = window.fetch;
 let seen = null;
 let geminiReply = null;
 window.fetch = async (url, opts) => {
-  seen = { url: String(url), key: opts.headers['x-goog-api-key'], body: JSON.parse(opts.body) };
+  seen = { url: String(url), key: opts.headers['x-goog-api-key'], body: JSON.parse(await new Response(opts.body).text()) };
   if (typeof geminiReply === 'function') return geminiReply(String(url));
   return typeof geminiReply === 'string' ? new Response(geminiReply) : new Response(JSON.stringify(geminiReply));
 };
@@ -698,26 +789,51 @@ try {
   check('照片太大 → 413', (await call({ ...goodBody, image: 'A'.repeat(4_100_000) })).status, 413);
   check('别的路径 → 404', (await call(goodBody, 'https://ok.example', 'POST', '/abc')).status, 404);
 
-  geminiReply = { candidates: [{ content: { parts: [{ text: JSON.stringify({ lines: [
-    { matchedItemName: '大蓝成', rawText: '大蓝成', qty: 2.4, confidence: 'high' },
-    { matchedItemName: '鲨鱼', rawText: '鲨鱼', qty: -1, price: 1000, confidence: 'whatever' },
-  ] }) }] } }] };
+  geminiReply = says({ photo: 1, lines: [
+    { raw: '大蓝成', name: '大蓝成', qty: '2.4', conf: 'high' },
+    { raw: '鲨鱼', name: '鲨鱼', qty: '-1', price: '1000', conf: 'whatever' },
+  ] });
   const ok = await call(goodBody);
   const okJson = await ok.json();
   check('正常 → 200', ok.status, 200);
-  check('清单外鱼名、负数量、超过 999.99 的单价都改成 null，把握改成 low', okJson.lines[1], { matchedItemName: null, rawText: '鲨鱼', qty: null, price: null, confidence: 'low', parts: null, row: null, writtenAmount: null, struck: false });
-  check('要求回传单价', SCHEMA_HAS_PRICE(seen.body), true);
+  check('清单外鱼名、负数量、超过 999.99 的单价都改成 null，把握改成 low', okJson.lines[1], { matchedItemName: null, rawText: '鲨鱼', qty: null, dot: false, price: null, confidence: 'low', box: null, parts: null, row: null, writtenAmount: null, struck: false });
+  check('要求回传单价；数量、单价照写的抄成文字（「4.0」跟「4」分得出来）', [ONE_SLIP(seen.body).lines.items.properties.qty.type, ONE_SLIP(seen.body).lines.items.properties.price.type], ['STRING', 'STRING']);
   check('key 放在 header，不在网址里', [seen.key, seen.url.includes('test-key')], ['test-key', false]);
   check('提示词带上候选清单和别名', seen.body.systemInstruction.parts[0].text.includes('大蓝成＝圆蓝'), true);
   check('要求严格 JSON', seen.body.generationConfig.responseMimeType, 'application/json');
   check('回传给前端的结果前端也接受', ocr.validateOcr(okJson, oItems).length, 2);
 
-  const okText = { candidates: [{ content: { parts: [{ text: JSON.stringify({ lines: [{ matchedItemName: '毛仔', rawText: '毛仔', qty: 1, confidence: 'high' }] }) }] } }] };
+  const okText = says({ photo: 1, lines: [{ raw: '毛仔', name: '毛仔', qty: '1.0', conf: 'high' }] });
   geminiReply = (url) => url.includes('/busy:') ? new Response('{}', { status: 503 }) : new Response(JSON.stringify(okText));
   const fb = await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,spare' });
   check('第一个模型太忙 → 自动换第二个', [fb.status, seen.url.includes('/spare:')], [200, true]);
   geminiReply = () => new Response('{}', { status: 503 });
   check('全部模型都太忙 → 502', (await call(goodBody, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: 'busy,busy2' })).status, 502);
+
+  // 新的手机：几张照片一起送，两个模型同时各读一次
+  const three = { ...goodBody, more: ['QUJE', 'QUJF'] }, asked = [], P = (photo, qty) => ({ photo, slipNo: String(photo), date: '3/7/26', lines: [{ row: 1, raw: '毛仔', name: '毛仔', qty, price: '3.50', conf: 'high', box: [100, 500, 130, 640] }] });
+  const name = (url) => /models\/([^:]+):/.exec(url)[1], ask3 = (list) => call(three, 'https://ok.example', 'POST', '/ocr', { ...env, GEMINI_MODEL: list });
+  const reply = (by) => { asked.length = 0; geminiReply = (url) => { asked.push(name(url)); const r = by[name(url)]; return typeof r === 'number' ? new Response(JSON.stringify({ error: { details: [{ quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier' }] } }), { status: r }) : new Response(JSON.stringify(r)); }; };
+  reply({ a: says(P(3, '3.3'), P(1, '1.1'), P(2, '2.0')), b: says(P(1, '1.1'), P(2, '2')) });
+  const r3 = await ask3('a:low,b:minimal|c'), j3 = await r3.json();
+  check('三张照片 → 照照片的顺序回，每张最多两次读法；一次没读到的那张就只有一次', [r3.status, j3.slips.map((s) => s.reads.map((r) => [r.strong, r.slipNo, r.lines[0].qty, r.lines[0].dot]))], [200, [[[true, '1', 1.1, true], [true, '1', 1.1, true]], [[true, '2', 2, true], [true, '2', 2, false]], [[true, '3', 3.3, true]]]]);
+  check('只问两个模型，后备的不用', asked.sort(), ['a', 'b']);
+  check('照片一张张标好第几张', seen.body.contents[0].parts.map((p) => p.text || p.inlineData.data), ['第 1 张照片：', 'QUJD', '第 2 张照片：', 'QUJE', '第 3 张照片：', 'QUJF']);
+  reply({ a: 503, b: says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3')), c: says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3')) });
+  check('一个太忙 → 后备的补上，还是有两次；后备的记着比较会看错', (await (await ask3('a,b|c')).json()).slips[0].reads.map((r) => r.strong), [true, false]);
+  reply({ a: 503, b: says(P(1, '1.1'), P(2, '2.0'), P(3, '3.3')), c: 503 });
+  check('只剩一个读得到 → 只有一次，照样给', (await (await ask3('a,b|c')).json()).slips.map((s) => s.reads.length), [1, 1, 1]);
+  reply({ a: 429, b: 429, c: 404 });
+  const q3 = await ask3('a,b|c'), jq = await q3.json();
+  check('Google 今天的次数都用完了 → 讲清楚，不说认不出', [q3.status, jq.error, /用完/.test(jq.message)], [429, 'google_quota', true]);
+  reply({ a: 429, b: 503, c: 503 });
+  check('有的用完、有的只是忙 → 是忙，等一下再试', [(await ask3('a,b|c')).status], [502]);
+  check('一次最多 3 张', (await call({ ...goodBody, more: ['QUJE', 'QUJF', 'QUJG'] })).status, 400);
+  check('模型清单：前面是准的、| 后面是后备，冒号后面是想多久', worker.modelList('a:low, b:minimal|c'), [{ name: 'a', think: 'low', strong: true }, { name: 'b', think: 'minimal', strong: true }, { name: 'c', think: 'low', strong: false }]);
+  check('单上的日期各种写法', ['17/11', '17-11-26', '17.11.2026', ' 3 / 7 / 26 ', '32/1', '5/13/26', '昨天', null].map((v) => Object.values(worker.slipDate(v))), [['17/11', null], ['17/11', 2026], ['17/11', 2026], ['3/7', 2026], [null, null], [null, null], [null, null], [null, null]]);
+  const cs = (o) => worker.cleanSlips({ slips: [{ photo: 1, lines: [], ...o }] }, [], 1)[0], cl = (o) => cs({ lines: [{ raw: 'x', ...o }] }).lines[0];
+  check('数字的写法：逗号当小数点、千分号拿掉、有别的字就当看不清', ['4.0', '4', '4,5', '1,212.00', '4.25', '3x', '', '0'].map((amount) => cl({ amount }).writtenAmount), [4, 4, 4.5, 1212, 4.25, null, null, null]);
+  check('位置不合理（上下反了、超出范围）→ 不要', [cl({ box: [130, 500, 100, 640] }).box, cl({ box: [100, 500, 130, 1640] }).box, cs({ amountCol: [900, 700] }).amountCol, cs({ turn: 45 }).turn], [null, null, null, 0]);
 
   geminiReply = { candidates: [{ content: { parts: [{ text: '这不是 JSON' }] } }] };
   check('Gemini 回乱码 → 502', (await call(goodBody)).status, 502);

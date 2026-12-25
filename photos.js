@@ -1,23 +1,23 @@
 // 【Claude（Anthropic）制作 · 算鱼账 第三版界面】
-// photos.js —— 拍单子：连续拍、从相册选、排队认字、认好了打开来核对；没有疑问的单可以自动存
+// photos.js —— 拍单子：连续拍、从相册选、排队认字、认好的变成草稿；没有疑问的单可以自动存（整批核对那一页在 batch.js）
 // 照片一拍好就先存进手机，再排队认字：没网、认不出来、App 被关掉，照片都不会不见
 
 import {
-  h, btn, icon, go, topBar, openLayer, confirmDialog, alertDialog, chooseDialog, textPrompt, menu, toast, undoBar, showError, redraw, pickFile, pickFiles,
+  h, btn, icon, go, openLayer, alertDialog, chooseDialog, textPrompt, toast, showError, redraw, pickFile, pickFiles,
 } from './ui.js';
-import { todayStr, addDays, formatDateCN, quotaBack } from './calc.js';
+import { todayStr, addDays } from './calc.js';
 import * as db from './db.js';
 import * as boats from './boats.js';
 import * as receipts from './receipts.js';
 import * as ocr from './ocr.js';
 import * as sync from './sync.js';
-import { state, busyNow, refreshIdle, deviceLabel, photoUrl, showPhoto, lazyList, multiPick } from './common.js';
-import { draftPage, autoDateByNo } from './slip.js';
+import { state, refreshIdle, deviceLabel } from './common.js';
+import { draftPage, autoDate } from './slip.js';
+import { batchChanged } from './batch.js';
 
 // ═════════ 拍、选 ═════════
-// 新一批照片：认好第一张就自己打开，核对完一张接着下一张
+// 新一批照片：只有一张就认好自己打开；好几张就在同一页一起核对
 function startBatch() {
-  state.run = 0;
   state.just = [];
   state.autoOpen = true;
   go('#/batch');
@@ -39,6 +39,7 @@ export async function addPhotos(files) {
   for (let i = 0; i < files.length; i++) {
     note.textContent = files.length > 1 ? `正在存照片… ${i + 1} / ${files.length}` : '正在存照片…';
     try { await ocr.addToQueue(await ocr.savePhoto(await ocr.compressImage(files[i]))); } catch (e) { console.error(e); bad += 1; }
+    if (i % ocr.pace.group === ocr.pace.group - 1) ocr.processQueue(onQueueChange); // 存好一组就先去认，不用等全部存完
   }
   close();
   ocr.processQueue(onQueueChange);
@@ -115,25 +116,17 @@ async function burstCamera(fallback) {
 }
 
 // ═════════ 排队的有变化 ═════════
-// 每认好一张就叫一次：可以自动存的先存；在清单页等着的就自己打开第一张；其他时候只更新画面
+// 每认好一组就叫一次：可以自动存的先存，再更新画面
 let autoRun = Promise.resolve();
 export async function onQueueChange() {
   if (state.settings?.autoSave) {
     autoRun = autoRun.then(autoSaveAll).catch((e) => console.error(e));
     await autoRun;
   }
-  if (state.autoOpen && location.hash === '#/batch' && !busyNow()) return openFirst();
-  refreshIdle('#/home', '#/batch');
+  if (location.hash === '#/batch') batchChanged(); else refreshIdle('#/home');
 }
 // 要她看的：认好了，而且试过了不能自动存（没开自动存，就是认好的全部）
-const forHer = (q) => q.status === 'done' && !!(!state.settings?.autoSave || q.noAuto || q.draft);
-// 清单里第一张要她看的；没有就继续等。全部都自动存好了，就给她看存了哪几张
-async function openFirst() {
-  const queue = await ocr.getQueue(), next = queue.find(forHer);
-  if (!next && (queue.length || !(await db.getMeta('autoSaved'))?.length)) return redraw();
-  state.autoOpen = false;
-  return next ? openQueued(next) : go('#/saved/auto', { level: 1 });
-}
+export const forHer = (q) => q.status === 'done' && !!(!state.settings?.autoSave || q.noAuto || q.draft?.touched);
 
 // ═════════ 这张单是哪艘船的 ═════════
 // 新开一艘船：鱼名先照抄常用的那艘，不用一个个打
@@ -147,28 +140,32 @@ export async function newBoat(name, code = '') {
 }
 
 const NEW = '\u0000new';
-// 单上写的船号认得就直接用，只有一艘船也不用问；其他才问她。回传 { boat, taught, made }，她按取消就是 null
-//   taught = 刚刚教它「5000 就是渔船 A」；made = 刚刚新开的船：等一下她说选错了，要收得回来
-async function boatForSlip(text) {
+// 单上写的船号认得就直接用，只有一艘船也不用问；认不出来回传 null，要问她
+export async function knownBoat({ boat: text = null, boat2 = null }) {
   const all = await boats.listBoats(true), list = all.filter((b) => b.active);
-  const hit = text ? boats.findBoatByText(all, text) : null; // 停用的船也认：船不卖了，旧单还是会拿来
-  if (hit) return { boat: hit };
-  if (list.length === 1 && !text) return { boat: list[0] };
-  if (list.length === 1 && await boats.isUnusedDemo(list[0])) { // 第一次用：手机里只有还没用过的示范船，那艘就是它
-    const boat = await boats.claimDemo(list[0].id, text);
-    toast(`单上写「${text}」，船名就叫 ${boat.name}`);
-    return { boat };
-  }
-  const last = state.settings?.lastBoatId;
+  const hits = new Map([text, boat2].map((t) => t && boats.findBoatByText(all, t)).filter(Boolean).map((b) => [b.id, b])); // 停用的船也认：船不卖了，旧单还是会拿来
+  if (hits.size) return hits.size === 1 ? [...hits.values()][0] : null; // 两次看到的是两艘船：问她
+  if (list.length !== 1) return null;
+  if (!text) return list[0];
+  if (!(await boats.isUnusedDemo(list[0]))) return null;
+  const boat = await boats.claimDemo(list[0].id, text); // 第一次用：手机里只有还没用过的示范船，那艘就是它
+  toast(`单上写「${text}」，船名就叫 ${boat.name}`);
+  return boat;
+}
+// 问她是哪艘船：题目和选项
+export async function boatAsk(text) {
+  const list = await boats.listBoats(false), last = state.settings?.lastBoatId;
   const gone = text ? (await boats.listDeletedBoats()).find((b) => boats.boatMatchesText(b, text)) : null;
   const row = (label, value, mark = false) => ({ label, value, mark, cls: 'row' });
-  const options = text ? [
+  return { title: text ? `单上写「${text}」，是哪艘船？` : '单上没写船名，是哪艘船？', options: text ? [
     gone ? row(`拿回删掉的船「${gone.name}」`, gone.id, true) : row(`新的船「${text}」`, NEW, true),
     ...list.filter((b) => !b.code).map((b) => row(`「${text}」就是 ${b.name}`, b.id)),
     ...list.filter((b) => b.code).map((b) => row(`${b.name}（船号 ${b.code}）`, b.id)),
-  ] : [...list.map((b) => row(b.name, b.id, b.id === last)), row('＋ 新的船', NEW)];
-  const id = await chooseDialog({ title: text ? `单上写「${text}」，是哪艘船？` : '单上没写船名，是哪艘船？', options });
-  if (!id) return null;
+  ] : [...list.map((b) => row(b.name, b.id, b.id === last)), row('＋ 新的船', NEW)] };
+}
+// 她选了哪个 → { boat, taught, made }；要自己写船名、又按了取消就是 null
+//   taught = 刚刚教它「5000 就是渔船 A」；made = 刚刚新开的船：等一下她说选错了，要收得回来
+export async function boatPicked(text, id) {
   if (id === NEW) {
     const name = text || await textPrompt({ title: '船叫什么名字？', placeholder: '例如：5000' });
     if (!name) return null;
@@ -176,8 +173,8 @@ async function boatForSlip(text) {
     toast(`新的船「${boat.name}」开好了`);
     return { boat, made: boat.id };
   }
-  if (id === gone?.id) { await boats.restoreBoat(id); await boats.setBoatActive(id, 1); return { boat: await boats.getBoat(id) }; }
-  const boat = list.find((b) => b.id === id);
+  const boat = await boats.getBoat(id);
+  if (boat.deleted) { await boats.restoreBoat(id); await boats.setBoatActive(id, 1); return { boat: await boats.getBoat(id) }; }
   if (text && !boat.code) { // 记住：下次单上写这个就直接认出这艘船。已经有船号的船不动它，免得教错
     await boats.setBoatCode(id, text);
     toast(`记住了：单上写「${text}」就是 ${boat.name}`);
@@ -187,26 +184,29 @@ async function boatForSlip(text) {
 }
 
 // ═════════ 认好的照片 → 草稿 ═════════
-async function draftFromQueue(q, boat) {
+export async function draftFromQueue(q, { boat, taught = null, made = null }) {
   const meta = q.raw ? ocr.slipMeta(q.raw) : {};
+  if (meta.style && boat.slipStyle?.auto !== 0) await boats.setSlipStyle(boat.id, { ...meta.style, auto: 1 }).catch(() => {});
   try {
     const d = await ocr.toDraft(boat, q.photoId, ocr.validateOcr(q.raw, await boats.listItems(boat.id)), meta);
-    d.boatOnSlip = meta.boat || null;
-    d.gridAsk = ocr.gridAsk(d, q.raw); // 照片上的格子等画面出来了再量，不用她等
+    Object.assign(d, { boatOnSlip: meta.boat || null, taught, made });
+    const ask = ocr.gridAsk(d, q.raw), grid = ask?.boxes ? await ocr.measureGrid(q.photoId, ask).catch(() => null) : null; // 照片上的格子：有每一行的位置就量得很快，放大的照片马上用得到
+    if (grid) d.grid = grid;
+    if (ask && !ask.boxes) d.gridAsk = ask; // 旧的云端没有给位置，手机自己找比较久：等画面出来了再量，不用她等
     d.clean = isClean(d);
     return d;
   } catch { // 没认出来、或认出来的东西不能用：对着照片手动输入
     const d = await receipts.newDraft(boat, 'manual', q.photoId);
     if (meta.date) d.date = meta.date;
     else { d.dateUnset = true; d.shotDate = await ocr.photoShotDate(q.photoId); }
-    if (meta.no) d.no = meta.no;
+    d.no = meta.no || await receipts.likelyNo(boat.id, (await ocr.getQueue()).filter((x) => x.draft?.boatId === boat.id).map((x) => x.draft.no));
     return d;
   }
 }
-// 每一格都清楚：没有小计、没有要看的地方，连「价钱跟上次不同」「第一次的价钱」都没有
+// 每一格都清楚：两次认字都一样，没有小计、没有要看的地方，连「价钱跟上次不同」「第一次的价钱」都没有
 function isClean(d) {
   const sure = receipts.totalProven(d);
-  return !d.dateUnset && !!d.dateFromPhoto && !!d.noFromPhoto && d.lines.length > 0 && (d.writtenTotalCents == null || sure)
+  return !d.dateUnset && !!d.dateFromPhoto && !!d.noFromPhoto && !d.solo && !d.date2 && !d.no2 && d.lines.length > 0 && (d.writtenTotalCents == null || sure)
     && d.lines.every((l) => !l.aside && !receipts.lineIssues(l, sure).length);
 }
 
@@ -233,9 +233,9 @@ export async function editTouched(d) {
   return !!orig && key(orig, [...orig.lines, ...(orig.aside || [])]) !== key(d, d.lines);
 }
 
-// 打开清单里的一张来核对；replace = 核对完一张接着下一张（返回时不用一张张退）
+// 打开清单里的一张来核对；真的打开了才回传 true
 let opening = null; // 正在打开哪一张：连按两下只开一次，自动存也不碰它
-export async function openQueued(q0, { replace = false } = {}) { // 真的打开了才回传 true
+export async function openQueued(q0) {
   if (opening) return false;
   opening = q0.photoId;
   try {
@@ -246,44 +246,28 @@ export async function openQueued(q0, { replace = false } = {}) { // 真的打开
     if (!q) { if (wait) toast('这张刚刚自动存好了'); redraw(); return false; }
     let d = q0.raw === null && q.raw ? null : q.draft; // 她选了「手动输入」就不用之前认的
     if (!d) {
-      const raw = q0.raw === null ? null : q.raw, meta = raw ? ocr.slipMeta(raw) : {};
-      const pick = await boatForSlip(meta.boat);
+      const raw = q0.raw === null ? null : q.raw, meta = raw ? ocr.slipMeta(raw) : {}, known = await knownBoat(meta);
+      const id = known ? null : await chooseDialog(await boatAsk(meta.boat)), pick = known ? { boat: known } : id && await boatPicked(meta.boat, id);
       if (!pick) return false;
-      if (meta.style && pick.boat.slipStyle?.auto !== 0) await boats.setSlipStyle(pick.boat.id, { ...meta.style, auto: 1 }).catch(() => {});
-      d = await draftFromQueue({ ...q, raw }, pick.boat);
+      d = await draftFromQueue({ ...q, raw }, pick);
       if (raw && d.source !== 'photo') toast('这张看不出每一行，请对着照片输入', 'error');
-      Object.assign(d, { taught: pick.taught || null, made: pick.made || null });
-      await autoDateByNo(d).catch(() => false);
+      await autoDate(d);
     }
     await receipts.saveDraft(d);
-    go(draftPage(d), { replace, fresh: true });
+    go(draftPage(d), { fresh: true });
     return true;
   } catch (e) { showError(e); return false; } finally { opening = null; }
-}
-
-// 核对完这一批里的下一张；没有认好的就回清单等；全部做完回传 false
-export async function openNext() {
-  const queue = await ocr.getQueue();
-  const next = queue.find(forHer);
-  if (next) {
-    if (!(await openQueued(next, { replace: true }))) go('#/batch', { replace: true });
-    return true;
-  }
-  if (!queue.length) return false;
-  state.autoOpen = queue.some((q) => q.status !== 'failed'); // 还在认、还在自动存：好了自己打开
-  go('#/batch', { replace: true });
-  return true;
 }
 
 // ═════════ 自动存 ═════════
 // 设定里开了才会：船、日期、单号都是单上清楚写着的，每一行都没有要看的地方。存了会列在主页，不对可以放回去自己看
 let autoNow = null; // 正在自动存的那张 { photoId, job }
-let asked = ''; // 清单页催过哪几张去自动存：同一批只催一次（存不进手机时才不会一直重画）
+export const autoSaving = () => autoRun; // 等正在自动存的都存完
 async function autoSaveAll() {
   for (const { photoId } of await ocr.getQueue()) {
     const q = (await ocr.getQueue()).find((x) => x.photoId === photoId); // 存前面几张的时候，她可能已经打开这张、或拿掉了
     const hers = (await receipts.loadDraft())?.photoId; // 她正在核对的那张不碰
-    if (q?.status !== 'done' || q.draft || q.noAuto || photoId === hers || photoId === opening) continue;
+    if (q?.status !== 'done' || q.draft?.touched || q.noAuto || photoId === hers || photoId === opening) continue;
     autoNow = { photoId, job: autoSaveItem(q) };
     try { await autoNow.job; } finally { autoNow = null; }
   }
@@ -298,11 +282,11 @@ async function autoSaveItem(q) {
 }
 async function autoSaveOne(q) {
   const meta = ocr.slipMeta(q.raw), today = todayStr();
-  if (!meta.no || !meta.date || meta.date > today || meta.date < addDays(today, -35)) return null;
+  if (!meta.no || !meta.date || meta.boat2 || meta.date > today || meta.date < addDays(today, -35)) return null;
   const list = await boats.listBoats(false);
   const boat = meta.boat ? boats.findBoatByText(list, meta.boat) : list.length === 1 ? list[0] : null;
   if (!boat || (await receipts.farNo(boat.id, meta.no))) return null;
-  const d = await draftFromQueue(q, boat);
+  const d = await draftFromQueue(q, { boat });
   if (d.source !== 'photo' || !d.clean) return null;
   const grid = await ocr.measureGrid(q.photoId, d.gridAsk).catch(() => null);
   if (grid) d.grid = grid;
@@ -319,70 +303,6 @@ export async function undoAuto(ids) {
   await receipts.setDeletedMany(hit.map((x) => x.id), 1);
   await ocr.addManyToQueue(hit.map((x) => x.item));
   await db.setMeta('autoSaved', list.filter((x) => !ids.includes(x.id)));
-}
-
-// ═════════ 等着核对的照片 ═════════
-const STATUS = { waiting: '排队等认字', working: '正在认字…', done: '认好了', failed: '认不出来' };
-export async function pageBatch(show) {
-  const queue = await ocr.getQueue();
-  const done = queue.filter((q) => q.status === 'done'), wait = queue.filter((q) => q.status === 'waiting' || q.status === 'working');
-  const pause = await ocr.queuePause(), now = await receipts.loadDraft();
-  const unseen = done.filter((q) => !forHer(q) && q.photoId !== now?.photoId), ready = done.filter((q) => !unseen.includes(q)); // unseen：还没看过能不能自动存的
-  const key = unseen.map((q) => q.photoId).join();
-  if (key && key !== asked && !autoNow) { asked = key; onQueueChange(); }
-
-  const remove = async (list) => {
-    const ok = await confirmDialog({ title: list.length > 1 ? `这 ${list.length} 张照片不用开单？` : '这张照片不用开单？', text: '只是从这里拿掉，照片还留在手机里。', ok: '拿掉', danger: true });
-    if (!ok) return false;
-    await ocr.removeManyFromQueue(list.map((q) => q.photoId));
-    undoBar(`拿掉了 ${list.length} 张`, async () => { await ocr.addManyToQueue(list); redraw(); });
-    return true;
-  };
-  const again = async (q) => { await ocr.retryQueue(q.photoId); ocr.processQueue(onQueueChange, { force: true }); redraw(); };
-  const more = async (q) => {
-    const url = await photoUrl(q.photoId);
-    return menu(STATUS[q.status] + (q.error ? `：${q.error}` : ''), [
-      { label: '对着照片手动输入', icon: 'pencil', run: () => openQueued({ ...q, raw: null }) },
-      url && { label: '看照片', icon: 'image', run: () => showPhoto(url) },
-      q.status !== 'working' && { label: '再认一次', icon: 'camera', run: () => again(q) },
-      { label: '拿掉，不用开单', icon: 'trash', danger: true, run: async () => { if (await remove([q])) redraw(); } },
-    ]);
-  };
-
-  const row = (q) => {
-    const img = h('img', { class: 'q-thumb', alt: '', loading: 'lazy', decoding: 'async' });
-    photoUrl(q.photoId).then((u) => { if (u) img.src = u; });
-    const meta = q.raw ? ocr.slipMeta(q.raw) : {}, half = q.draft || now?.photoId === q.photoId;
-    const ready = q.status === 'done', tag = half ? ['yellow', '核对到一半'] : ready ? ['green', '核对'] : q.status === 'failed' ? ['red', '看一下'] : null;
-    return h('div', { class: 'q-row' },
-      h('button', { type: 'button', class: 'q-main', onclick: () => (ready || half ? openQueued(q) : more(q)) },
-        img,
-        h('div', { class: 'q-mid' },
-          h('b', null, ready ? meta.boat || '没写船名' : STATUS[q.status]),
-          h('span', null, ready ? [meta.no ? `单号 ${meta.no}` : '没写单号', meta.date ? formatDateCN(meta.date) : '没写日期'].join('　') : q.status === 'failed' ? (q.error || '点这里手动输入，或再认一次') : '')),
-        tag ? h('span', { class: 'tag ' + tag[0] }, tag[1]) : null),
-      h('button', { type: 'button', class: 'q-more', 'aria-label': '更多', onclick: () => more(q) }, icon('more')));
-  };
-
-  const note = !wait.length ? null
-    : !navigator.onLine ? '现在没有网络。照片都存好了，有网就会自己接着认。'
-      : pause ? `今天免费的认字次数用完了，${quotaBack().text}会自己接着认。赶时间就点那张照片，手动输入。` : null;
-  const force = () => { ocr.processQueue(onQueueChange, { force: true }); toast('再试一次…'); redraw(); };
-
-  show(
-    topBar('等核对', () => go('#/home'), queue.length > 1 ? btn('多选', () => multiPick({
-      title: '拿掉', unit: '张', items: queue, getId: (q) => q.photoId,
-      renderItem: (q) => { const img = h('img', { class: 'q-thumb', alt: '' }); photoUrl(q.photoId).then((u) => { if (u) img.src = u; }); return [img, h('span', { class: 'grow' }, STATUS[q.status])]; },
-      actions: [{ label: (n) => `拿掉 ${n} 张`, icon: 'trash', cls: 'danger', run: remove }],
-    }), 'plain small-btn') : null),
-    note ? h('div', { class: 'hint stack' }, note, pause || !navigator.onLine ? btn('再试一次', force, 'plain') : null) : null,
-    wait.length && !note ? h('div', { class: 'working' }, h('div', { class: 'spinner small' }), h('p', null, wait.length === 1 ? '正在认字，等几秒…' : `正在认字，还有 ${wait.length} 张…`))
-      : unseen.length ? h('div', { class: 'working' }, h('div', { class: 'spinner small' }), h('p', null, '正在看哪几张可以自动存…')) : null,
-    queue.length ? lazyList(queue, row) : h('p', { class: 'big-text' }, '没有等着核对的单。拍好的单会排在这里。'),
-    h('div', { class: 'bottom-bar stack' },
-      ready.length ? btn(queue.length === 1 ? '开始核对' : `开始核对（${ready.length} 张认好了）`, () => { if (!state.run) state.just = []; openQueued(ready[0]); }, 'primary big') : null,
-      h('div', { class: 'row2' }, btn([icon('camera'), queue.length ? '继续拍' : '拍单子'], takePhotos, ready.length ? 'plain' : 'primary'), btn([icon('image'), '从相册选'], pickAlbum, 'plain'))));
-  if (state.autoOpen && done.some(forHer)) openFirst(); // 先有画面再开：她在「是哪艘船」按了取消，才不会留在空的页面
 }
 
 // ═════════ 从 WhatsApp 分享进来 ═════════

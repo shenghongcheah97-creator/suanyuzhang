@@ -5,6 +5,7 @@
 import * as db from './db.js';
 import { heldDupIds } from './calc.js';
 import { rebuildDayPrices } from './prices.js';
+import { fishKey } from './reads.js';
 
 export const SEED_ITEMS = [
   '毛仔', '大蓝成', '牛腩', '利仔', '成仔', '什鱼', '三班', '双牙', '目空', '咕',
@@ -167,11 +168,8 @@ export const moveBoat = async (id, dir) => move('boats', await listBoats(true), 
 export async function listItems(boatId, { includeInactive = false, byUsage = false } = {}) {
   return db.tx(['items', 'itemStats'], 'readonly', async (t) => {
     const items = (await db.getAllByIndex(t, 'items', 'boatId', boatId)).filter((i) => !i.deleted && (includeInactive || i.active));
-    const out = [];
-    for (const it of items) {
-      const s = await db.get(t, 'itemStats', it.id);
-      out.push({ ...it, usageCount: s?.usageCount || 0, lastUsedAt: s?.lastUsedAt || 0 });
-    }
+    const stats = await Promise.all(items.map((it) => db.get(t, 'itemStats', it.id))); // 一起要，不要一条条等：鱼名多的船，慢的手机要等半秒
+    const out = items.map((it, i) => ({ ...it, usageCount: stats[i]?.usageCount || 0, lastUsedAt: stats[i]?.lastUsedAt || 0 }));
     out.sort(byUsage ? (a, b) => b.usageCount - a.usageCount || bySort(a, b) : bySort);
     return out;
   });
@@ -234,9 +232,11 @@ export async function copyItems(fromId, toId) {
 // 新鱼名跟已经有的很像（差一个字、字调换了）：多半是同一种打错了，先问她。
 // 只是大小、等级不同的（大目力 / 目力 / A目力）价钱本来就不同，不算像；两个字的名字差一个字是常事，也不算
 export function similarItems(items, name) {
-  const base = (s) => s.replace(/^[A-Z大中小次①-⑳]/, '');
   const near = (a, b) => {
-    if (a === b || base(a) === base(b)) return false;
+    const x = fishKey(a), y = fishKey(b); // 「大小等级记号|其他字」
+    if (a === b) return false;
+    if (x === y) return true; // 双牙(大) / 大双牙
+    if (x.split('|')[1] === y.split('|')[1]) return false; // 各里① / 各里②、双牙(大) / 双牙(小)
     if ([...a].sort().join('') === [...b].sort().join('')) return true;
     if (Math.min(a.length, b.length) < 3 || Math.abs(a.length - b.length) > 1) return false;
     let i = 0, j = 0;

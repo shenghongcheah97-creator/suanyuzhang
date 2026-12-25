@@ -10,15 +10,14 @@ import * as boats from './boats.js';
 import * as receipts from './receipts.js';
 import * as ocr from './ocr.js';
 
-export const APP_VERSION = 38; // 每次上线跟 sw.js 的 VERSION 一起加 1
+export const APP_VERSION = 39; // 每次上线跟 sw.js 的 VERSION 一起加 1
 
 export const state = {
   settings: null,
   recBoat: null, recMonth: monthOf(todayStr()), recText: '', // 看记录：哪艘船、哪个月、找什么
   monMonth: monthOf(todayStr()), monTab: 'receipts', // 月结：哪个月、按单据或按鱼
-  run: 0, // 这一批照片核对好几张了（核对页写「第 3 / 5 张」）
   just: [], // 这一批刚存好的单（可以一次全部发给船家）
-  autoOpen: false, // 拍好了：第一张认出来就自己打开
+  autoOpen: false, // 刚拍了一张：认出来就自己打开
 };
 export const readOnly = () => !!state.settings?.readOnly;
 export const refreshSettings = async () => {

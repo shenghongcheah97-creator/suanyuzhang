@@ -42,7 +42,7 @@
 //   管理员口令错 10 次，管理员登录封锁 15 分钟；口令只在 wrangler secret，代码和资料库里都没有
 //   密码、找回码用 PBKDF2-SHA256 加盐存，云端没有原文
 //   通知用 Web Push：内容加密（RFC 8291），只送到 Google / Mozilla / 微软 / 苹果的推送服务，别的地址一律拒绝
-//   每本账每天最多识别 200 次
+//   每本账每天最多识别 200 张
 //   云端只存登录凭证、IP 的 SHA-256 哈希；不写任何日志
 //   Gemini 回传的内容先在这里校验一次，前端还会再校验一次
 
@@ -51,8 +51,11 @@ const MAX_IMAGE_B64 = 3_500_000;  // 照片 base64 上限，约 2.6MB 原图
 const MAX_LINES = 60;
 const CONF = ['high', 'medium', 'low'];
 const SESSION = /^[A-Za-z0-9_-]{43}$/; // 32 字节随机数的 base64url
-const GEMINI_TIMEOUT = 18000;     // 前端整体等 20 秒，这里留 2 秒给上传和回传
-const PER_MODEL_TIMEOUT = 8000;   // 一个模型最多等几秒，卡住就换下一个
+const MAX_PHOTOS = 3;             // 一次最多读几张单（Google 每分钟、每天算的是「次」，几张一起读才不会一下子用完）
+const PER_MODEL_TIMEOUT = 45000;  // 一个模型最多等几秒，卡住就换下一个
+const READ_TIMEOUT = 65000;       // 全部加起来最多几秒（手机等 90 秒）
+const READ_MORE = 25000;          // 有一个读好了，另一个最多再等几秒
+const READ_OLD = 18000;           // 旧版手机只等 20 秒：谁先读好就用谁的
 const RATE_PER_MIN = 60;
 const FAIL_LIMIT = 5;
 const BLOCK_MS = 15 * 60 * 1000;
@@ -64,7 +67,7 @@ const TABLES = ['boats', 'items', 'receipts', 'photos'];
 const NAME_FAIL_LIMIT = 10;
 const PBKDF2_ITER = 50000;        // 免费版每次请求 CPU 时间很少，5 万次够用（另外有封锁防猜）
 const CODE_ITER = 10000;          // 找回码是机器乱数出的，不怕猜常用字；少算一点，跟换密码合起来才不会超过 CPU 时间
-const API_VERSION = 2;            // 手机看这个决定要不要显示新功能（1 = 没有这个栏位）
+const API_VERSION = 3;            // 手机看这个决定要不要显示新功能（1 = 没有这个栏位）
 const MAX_SUBS = 10;              // 每本账最多几台手机收通知
 const MAX_PUSH_PER_RUN = 40;      // 每次定时最多发几个通知（免费版每次最多 50 个对外连线）
 // 出问题的种类：多久没好、失败几次才通知；通知过的 24 小时内不再重复
@@ -515,7 +518,8 @@ const FB_MAX_PARTS = 45;           // 一个文件最多约 54MB
 const FB_MAX_FILES = 3;
 const FB_PARTS_PER_DAY = 300;      // 每本账每天最多传几块（约 360MB）
 const FB_MIMES = ['image/jpeg', 'video/mp4', 'video/quicktime', 'video/webm'];
-const isB64 = (s) => typeof s === 'string' && s.length > 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(s);
+// 是不是 base64。用「有没有别的字」来找：照片很大，从头对到尾的写法要多花十倍时间
+const isB64 = (s) => typeof s === 'string' && s.length > 0 && !/[^A-Za-z0-9+/=]/.test(s);
 
 export function cleanFiles(list) {
   if (list == null) return [];
@@ -888,11 +892,13 @@ async function ocrRoute(env, body, fam, now) {
   if (!input) return [400, { error: 'bad_request' }];
   if (!env.GEMINI_API_KEY) return [500, { error: 'not_configured' }];
   const day = new Date(now + 8 * 3600000).toISOString().slice(0, 10); // 马来西亚时间的日期
-  const used = await env.DB.prepare(`INSERT INTO ocr_usage (family_hash, day, count) VALUES (?, ?, 1)
-    ON CONFLICT (family_hash, day) DO UPDATE SET count = count + 1 RETURNING count`).bind(fam, day).first('count');
-  if (used > OCR_PER_DAY) return [429, { error: 'quota', message: `今天的拍照识别次数用完了（每天 ${OCR_PER_DAY} 次），请先用手动输入，明天再拍` }];
+  const used = await env.DB.prepare(`INSERT INTO ocr_usage (family_hash, day, count) VALUES (?1, ?2, ?3)
+    ON CONFLICT (family_hash, day) DO UPDATE SET count = count + ?3 RETURNING count`).bind(fam, day, input.images.length).first('count');
+  if (used > OCR_PER_DAY) return [429, { error: 'quota', message: `今天的拍照识别次数用完了（每天 ${OCR_PER_DAY} 张），请先用手动输入，明天再拍` }];
   try {
-    return [200, await callGemini(env, input)];
+    const reads = await readSlips(env, input);
+    if (!input.many) return [200, reads[0].slips[0]]; // 旧版手机：一张照片、一次读的结果
+    return [200, { slips: input.images.map((_, i) => ({ reads: reads.filter((r) => r.slips[i]).map((r) => ({ strong: r.strong, ...r.slips[i] })) })) }];
   } catch (e) {
     // Google 免费版每个模型每天有次数（马来西亚下午 3、4 点重新算）；全部用完要讲清楚，不要只说认不出
     if (e.quota) return [429, { error: 'google_quota', message: `今天的拍照识别次数用完了，请先手动输入。${new Date(now + 8 * 3600000).getUTCHours() < 16 ? '今天' : '明天'}下午 4 点左右会恢复。` }];
@@ -993,7 +999,7 @@ async function bridge(env, payload) {
 async function photoPutRoute(env, body, fam, now) {
   const { photoId, folder, name, image } = body;
   if (!isId(photoId) || typeof folder !== 'string' || !/^\d{4}-\d{2}$/.test(folder) || typeof name !== 'string' || name.length > 120 || !name.includes(photoId)
-    || typeof image !== 'string' || !image || image.length > MAX_IMAGE_B64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(image)) return [400, { error: 'bad_request' }];
+    || !isB64(image) || image.length > MAX_IMAGE_B64) return [400, { error: 'bad_request' }];
   const row = await env.DB.prepare('SELECT drive_file_id, seq, server_updated_at FROM photos WHERE family_hash = ? AND id = ?').bind(fam, photoId).first();
   if (!row) return [409, { error: 'not_synced' }]; // 照片资料要先同步上来
   if (row.drive_file_id) return [200, { fileId: row.drive_file_id, seq: row.seq, serverUpdatedAt: row.server_updated_at }]; // 已经传过，不重复
@@ -1020,7 +1026,7 @@ async function photoGetRoute(env, body, fam) {
   if (!row?.drive_file_id) return [404, { error: 'no_photo' }]; // 只能拿自己家庭的照片
   try {
     const out = await bridge(env, { action: 'get', fileId: row.drive_file_id });
-    if (typeof out.dataBase64 !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(out.dataBase64)) return [502, { error: 'photo_failed' }];
+    if (!isB64(out.dataBase64)) return [502, { error: 'photo_failed' }];
     return [200, { mime: 'image/jpeg', image: out.dataBase64 }];
   } catch {
     return [502, { error: 'photo_failed' }];
@@ -1029,11 +1035,13 @@ async function photoGetRoute(env, body, fam) {
 
 const isName = (s) => typeof s === 'string' && s.trim().length > 0 && s.length <= 20;
 
-// 请求格式检查：家庭码、照片、候选鱼名清单
+// 请求格式检查：照片（第一张在 image，其他在 more）、候选鱼名清单
+// many：新版手机才会送 more（只有一张也送空的），回答两次读的结果；旧版只要一次
 export function checkInput(b) {
   if (!b || typeof b !== 'object') return null;
   if (b.mime !== 'image/jpeg') return null;
-  if (typeof b.image !== 'string' || !b.image || b.image.length > MAX_IMAGE_B64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b.image)) return null;
+  const many = Array.isArray(b.more), images = [b.image, ...(many ? b.more : [])];
+  if (images.length > MAX_PHOTOS || !images.every((d) => isB64(d) && d.length <= MAX_IMAGE_B64)) return null;
   if (!Array.isArray(b.candidates) || b.candidates.length > 300) return null; // 可以是空的：船还没有鱼名（例如全删了），认出来的鱼都让她新增
   const candidates = [];
   for (const c of b.candidates) {
@@ -1042,143 +1050,126 @@ export function checkInput(b) {
     if (aliases.length > 30 || !aliases.every(isName)) return null;
     candidates.push({ name: c.name.trim(), aliases: aliases.map((a) => a.trim()) });
   }
-  return { image: b.image, mime: b.mime, candidates };
+  return { images, many, candidates };
 }
 
+// 2026-12 用 21 张真单一句句试出来的写法。最有用的三条：
+//   数字照写的抄成文字（「4.0」和「4」分得出来；叫它填数字，4.2 常常变成 4）；
+//   2 写成一条弯线的写法讲清楚；每一行要给位置（逼它真的去看那一行，手机也拿来放大给她看）
 export function buildPrompt(candidates) {
   return [
-    '你在读马来西亚鱼行的手写送货单。单上每一行从左到右三栏：鱼名、数量（公斤）、单价（RM）。',
-    '读每一行的鱼名、数量、单价。不要自己算金额或加总，不要编造没有的行。',
-    'writtenAmount：这一行「银额 / Amount」那一栏如果已经有人写了金额，照写的数字填（例如写「291 | 00」就填 291）；空着就填 null。',
-    'writtenTotal：最下面「总计 / Total」格子如果已经写了，照写填；空着填 null。',
-    'amountCol：「银额 / Amount」那一栏在照片上的左右位置 [xmin, xmax]，用 0 到 1000 表示（照片最左边 0，最右边 1000）。qtyCol：「数量 / Quantity」那一栏的左右位置，同样写法。',
-    'totalBox：「总计 / Total」金额那一格在照片上的位置 [ymin, xmin, ymax, xmax]，用 0 到 1000 表示（左上角 0,0，右下角 1000,1000）。',
-    '单的上方如果有印好的单号（No. 后面的数字，常常是红色）就填 slipNo；有写日期（例如 17/11、17-11、17/11/26）就填 date，一律写成「日/月」（例如 17/11）。没有就填 null，不要猜。',
-    'year：日期后面有写年份才填（17/11/26 填 26，17/11/2026 填 2026）；没有写就填 null，不要猜。',
-    '单的最上面（M/s 那一行或第一行）手写的船名或船号（例如「5000」）照写填 boat；没有就填 null。',
-    'row：这一行写在表格的第几行（左边 NO. 那一栏印的数字，中间空着的行也要算）；看不出来填 null。',
-    'style：表格的颜色，用 #RRGGBB 写：headerBg 表头的底色，headerText 表头字的颜色，line 格线的颜色。看不出来就填 null。',
-    '鱼名那一栏、鱼名前面用短横连着的几个数字（例如「61-30」「47-60-67-66」）是每一篮的重量，加起来就是这一行的数量。把这些数字按顺序放进 parts（例如 [61,30]），它们不是鱼名也不是数量。',
-    '只有这种篮子重量、没有鱼名也没有数量单价的那一行（例如上一行写不下，下一行接着写「59-53-52」），是上面那一行的，把数字接着加进上面那一行的 parts，不要自己输出一行。',
-    '只有数量栏里的短横才可能是小数点；鱼名栏里的短横是分开篮子。',
-    '鱼名只能从下面的候选清单里选。清单每一行是一条鱼，写法是「正式名＝这艘船的其他写法」。',
-    'matchedItemName：对上了就填那条鱼的正式名（等号左边那个）；对不上清单里任何一个就填 null。',
-    'rawText：不管有没有对上，都填图上这一行的鱼名原文，只要鱼名（含 A、B 这种等级记号），不要包括篮子重量和「(什)」。',
-    '鱼名前面括号里的「什」（例如「(什) 来哥」）是分类记号，不是鱼名的一部分，配对时不看它。',
-    '圈起来或加括号的等级字母（Ⓐ目力、(A)目力、A目力）都当成「A目力」；清单里有一模一样的「A目力」就配对它。',
-    'qty：鱼名后面紧接着的第一个数字，是数量，最多 1 位小数。',
-    'price：数量后面的第二个数字，是单价，最多 2 位小数。不要把数量和单价对调。',
-    '读数字要特别小心：小数点常常写得很小，也可能写成逗号或短横（0,9 = 0.9；11-1 = 11.1；14.2 不是 142，0.7 不是 7）。',
-    '手写的 2 常常写得像「)」或「J」，不是 5；1 和 7、4 和 9、5 和 6、0 和 6 也容易混。',
-    '被划掉（有线穿过）的数字和字一律不要用；改正的数字通常写在它旁边（多数在左边），以改正的为准。鱼名和数量之间的其他小字是备注，不要当成鱼名或数量。',
-    'struck：整行（鱼名、数量、单价都一起）被一条线划掉、旁边也没有改正的，照原来的字输出这一行，struck 填 true；其他的行都填 false。',
-    '横跨两栏的算式（例如「68 -34」）或写在格子外的数字不要当单价；看不懂就把 confidence 降低。',
-    '数量照写的读：写了小数点（或逗号、短横、斜线当小数点，例如 0,9、11-1、7/5）才有小数；没写小数点的就是整数公斤（191 就是 191，65 就是 65，32 就是 32，404 就是 404，300 就是 300），绝对不要自己加小数点、也不要少读一个 0。有 parts 的话，数量应该等于 parts 加起来。',
-    '划掉的算式（例如旁边被划掉的「-34」「+34」）表示不用算，直接忽略。',
-    '鱼名带有等级或大小记号（①②③④、A、B、大、中、小、次、头）而清单里没有一模一样写法时，matchedItemName 填 null，不要配到相近的鱼（例如「各里②」不是「圆利」，「双牙(大)」清单里没有就填 null）。括号里的只数（例如「(6只)」）不算记号，可以照常配对。',
-    '没有把握的数字，宁可把 confidence 降低，也不要猜成确定。看不清就填 null。',
-    'confidence：鱼名和两个数字都很确定填 high；有一点不确定填 medium；很不确定填 low。',
-    '按单上从上到下的顺序输出。',
+    '你在读马来西亚鱼行的手写送货单。每张照片是一张单，一张照片输出一个 slips，photo 填第几张照片（从 1 开始），照顺序，不要漏，也不要把两张的内容混在一起。',
+    '单上每一行从左到右三栏：鱼名、数量（公斤）、单价（RM）。照单上从上到下的顺序输出 lines。不要自己算金额或加总，不要编造没有的行。没有的格子不用写出来。',
     '',
-    '候选清单：',
+    '【整张单】',
+    'turn：照片要顺时针转几度，单上印的字才是正的：0、90、180 或 270。本来就是正的填 0。',
+    'slipNo：印好的单号（No. 后面的数字，常常是红色）。boat：最上面（M/s 那一行或第一行）手写的船名或船号（例如「5000」）。没有就不写，不要猜。',
+    'date：写的日期，照「日/月/年」写（例如 17/11/26）；没有写年份就只写「日/月」；没有写日期就不写。日期里的 2、3、4 也要看清楚。',
+    'writtenTotal：最下面「总计 / Total」格子已经写了数字才填。',
+    '位置一律用 0 到 1000（左上角 0,0，右下角 1000,1000），照现在这张照片的样子量，不要先转正。dateBox：手写日期的位置 [ymin, xmin, ymax, xmax]。amountCol：「银额 / Amount」那一栏的左右位置 [xmin, xmax]。qtyCol：「数量 / Quantity」那一栏的左右位置。totalBox：「总计 / Total」金额那一格 [ymin, xmin, ymax, xmax]。',
+    'headerBg 表头的底色，headerText 表头字的颜色，line 格线的颜色，用 #RRGGBB。',
+    '',
+    '【每一行】',
+    'row：写在表格的第几行（左边 NO. 那一栏印的数字，中间空着的行也要算）。',
+    'raw：这一行鱼名的原文，照写的读，含等级、大小记号（A、B、①②③④、大、中、小、仔、次、头），不含篮子重量、只数「(6只)」和分类记号「(什)」。',
+    'name：在下面的候选清单里对得上才填，填那条鱼的正式名（等号左边那个）。等级、大小记号不一样就是不同的鱼，不要配到相近的（「各里②」不是「各里③」）。记号写在前面、后面、有没有括号、有没有圈都一样（「双牙(大)」「(大)双牙」「大双牙」是同一种；Ⓐ目力、(A)目力、A目力是同一种）。对不上就不写。',
+    '「目力」两个字常常写得很近，看起来像「助」：看到「助」，raw 就写「目力」，「大助」就写「大目力」。看起来像「古古」「吉吉」的是「咕咕」。',
+    '鱼名右边隔一段距离写的 (小)、(仔)、(大)、(中) 也是大小记号，要写进 raw（「硬尾　　(小)」写「硬尾(小)」）。鱼名和数量之间的其他小字（例如「(总)」、另外一支笔写的字）是备注，不是鱼名也不是数量。',
+    'qty：数量栏的数字，照写的一个字一个字抄（「4.0」就写 4.0，「8」就写 8，「4.ɔ」就写 4.2），最多 1 位小数。price：单价栏的数字，照写的抄，最多 2 位小数。不要对调。',
+    'box：这一行的数量和单价这两个数字合起来的位置 [ymin, xmin, ymax, xmax]，刚好框住这两个手写数字，每一行都要重新看，不要照上一行推。',
+    'amount：这一行「银额 / Amount」那一栏已经有人写了金额才填（「291 | 00」就是 291.00）。',
+    'parts：鱼名那一栏里用短横连着的几个数字（例如「61-30」「47-60-67-66」）是每一篮的重量，照顺序放进 parts（[61,30]），加起来就是这一行的数量；它们不是鱼名也不是数量。只有篮子重量、没有鱼名也没有数量单价的一行，是接着上面那一行的，加进上面那一行的 parts，不要自己输出一行。',
+    'struck：整行（鱼名、数量、单价都一起）被一条线划掉、旁边也没有改正的才填 true，照原来的字输出。',
+    '',
+    '【读数字】',
+    '写了小数点（或逗号、短横、斜线当小数点，例如 0,9、11-1、7/5，都写成 0.9、11.1、7.5）才有小数；小数点常常很小，要看仔细（14.2 不是 142，0.7 不是 7），小数点后面的那个数字也不可以漏掉。没写小数点的就是整数公斤（191 就是 191，65 就是 65，52 就是 52），绝对不要自己加小数点，也不要少读一个 0。',
+    '有些人的 2 只写一条弯线、底下没有横，像「ɔ」「)」「J」：这是 2。「ɔ.5」是 2.5，「9.ɔ」是 9.2，「5ɔ」是 52，「ɔ.0」是 2.0；它不是括号，不可以漏掉，也不是 3 或 5。3 有两个弯；5 上面有一横、下面一个弯。先看同一张单上别的 2、3、5 是怎样写的，再决定。1 和 7、4 和 9、5 和 6、0 和 6 也容易混。',
+    '被划掉的数字和字一律不要用；改正的数字通常写在旁边（多数在左边），以改正的为准。旁边已经划掉的算式（「-34」「+34」）表示不用算，不是单价。单价那一格只有一条横线、没有数字，就是没有单价。',
+    'conf：鱼名和两个数字都很确定填 high；有一点不确定填 medium；很不确定填 low。看不清的数字不要写，不要猜。',
+    '',
+    '候选清单（每行一种鱼，写法是「正式名＝这艘船的其他写法」）：',
     ...candidates.map((c) => [c.name, ...c.aliases].join('＝')),
   ].join('\n');
 }
 
-const SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    slipNo: { type: 'STRING', nullable: true },
-    boat: { type: 'STRING', nullable: true },
-    writtenTotal: { type: 'NUMBER', nullable: true },
-    totalBox: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true },
-    amountCol: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true },
-    qtyCol: { type: 'ARRAY', items: { type: 'INTEGER' }, nullable: true },
-    style: {
-      type: 'OBJECT', nullable: true,
-      properties: { headerBg: { type: 'STRING', nullable: true }, headerText: { type: 'STRING', nullable: true }, line: { type: 'STRING', nullable: true } },
-    },
-    date: { type: 'STRING', nullable: true },
-    year: { type: 'INTEGER', nullable: true },
-    lines: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          matchedItemName: { type: 'STRING', nullable: true },
-          rawText: { type: 'STRING' },
-          qty: { type: 'NUMBER', nullable: true },
-          price: { type: 'NUMBER', nullable: true },
-          confidence: { type: 'STRING', enum: CONF },
-          parts: { type: 'ARRAY', items: { type: 'NUMBER' }, nullable: true },
-          row: { type: 'INTEGER', nullable: true },
-          writtenAmount: { type: 'NUMBER', nullable: true },
-          struck: { type: 'BOOLEAN', nullable: true },
-        },
-        required: ['matchedItemName', 'rawText', 'qty', 'price', 'confidence'],
+const N = { nullable: true }, STR = { type: 'STRING', ...N }, INTS = { type: 'ARRAY', items: { type: 'INTEGER' }, ...N };
+const ordered = (properties, required) => ({ type: 'OBJECT', properties, required, propertyOrdering: Object.keys(properties) });
+const SCHEMA = ordered({
+  slips: {
+    type: 'ARRAY',
+    items: ordered({
+      photo: { type: 'INTEGER' }, turn: { type: 'INTEGER' }, slipNo: STR, boat: STR, date: STR, writtenTotal: STR,
+      dateBox: INTS, totalBox: INTS, amountCol: INTS, qtyCol: INTS, headerBg: STR, headerText: STR, line: STR,
+      lines: {
+        type: 'ARRAY',
+        items: ordered({
+          row: { type: 'INTEGER', ...N }, raw: { type: 'STRING' }, name: STR, qty: STR, price: STR, conf: { type: 'STRING', enum: CONF },
+          box: { type: 'ARRAY', items: { type: 'INTEGER' } }, parts: { type: 'ARRAY', items: { type: 'NUMBER' }, ...N }, amount: STR, struck: { type: 'BOOLEAN', ...N },
+        }, ['row', 'raw', 'qty', 'price', 'conf', 'box']),
       },
-    },
+    }, ['photo', 'turn', 'lines']),
   },
-  required: ['lines'],
-};
+}, ['slips']);
 
-// GEMINI_MODEL 可以写几个，用逗号隔开：第一个太忙（503/429）或被停用（404）就自动换下一个，全部共用 18 秒
-async function callGemini(env, input) {
-  const models = String(env.GEMINI_MODEL || 'gemini-3.8-flash').split(',').map((s) => s.trim()).filter(Boolean);
-  const body = JSON.stringify({
-    systemInstruction: { parts: [{ text: buildPrompt(input.candidates) }] },
-    contents: [{ role: 'user', parts: [{ inlineData: { mimeType: input.mime, data: input.image } }, { text: '请读这张单。' }] }],
-    // 少想一点：2026-12 测，想很多要 17~20 秒（会超时），少想只要 3 秒，读出来一样
-    generationConfig: { temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA, thinkingConfig: { thinkingLevel: 'low' } },
-  });
-  const deadline = Date.now() + GEMINI_TIMEOUT;
-  const usedUp = new Set(); // 今天免费次数用完的模型
-  // 全部都太忙就再轮，最多 3 圈（太忙通常 2 秒内就回，不会拖太久）
-  for (let i = 0; i < models.length * 3; i++) {
-    const model = models[i % models.length];
-    if (usedUp.has(model)) continue;
-    const left = deadline - Date.now();
-    if (left < 1000) break;
-    // 每个模型最多等 8 秒：2026-12 第一个模型卡住不回，以前把 18 秒全耗在它身上，结果张张都失败
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), Math.min(left, PER_MODEL_TIMEOUT));
-    let res;
-    try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, // key 放 header，不放网址
-        body,
-        signal: ctrl.signal,
-      });
-    } catch {
-      continue; // 等太久或连不上：换下一个
-    } finally {
-      clearTimeout(timer);
-    }
-    if (res.status === 429 && /PerDay/.test(await res.text().catch(() => ''))) { usedUp.add(model); continue; }
-    if ([404, 429, 500, 503].includes(res.status)) continue;
-    if (!res.ok) throw new Error('gemini');
-    const data = await res.json();
-    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('');
-    return cleanOcr(JSON.parse(text), input.candidates);
-  }
-  throw Object.assign(new Error('gemini busy'), { quota: usedUp.size === models.length });
+// GEMINI_MODEL：模型用逗号隔开，冒号后面是想多久（minimal / low）。「|」后面的比较会看错，前面的都用不了才轮到它们
+export function modelList(text) {
+  return String(text || 'gemini-3.8-flash').split('|').flatMap((part, i) => part.split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+    const [name, think] = s.split(':');
+    return { name, think: think || 'low', strong: i === 0 };
+  }));
 }
 
-// 第一道校验：结构不对就整个失败；鱼名不在清单里改成 null；数字超范围改成 null
+// 两个模型同时各读一次：同一格两个都看错、又错成一样的，很少（21 张真单 200 多行只有 1 行），手机把两次不一样的格子拿来问她。
+// 太忙、停用、次数用完、等太久、回的东西不对，都换清单上的下一个。回传 [{ strong, slips: [每张照片] }]，最少一次
+async function readSlips(env, input) {
+  const models = modelList(env.GEMINI_MODEL), reads = [], stop = new AbortController();
+  const end = Date.now() + (input.many ? READ_TIMEOUT : READ_OLD);
+  // 三张照片约 1 MB，Cloudflare 免费版一次请求自己只能算约 10 毫秒：文字排成 JSON，照片直接接上去（检查过只有 base64 的字，不用再排）
+  const text = JSON.stringify({ systemInstruction: { parts: [{ text: buildPrompt(input.candidates) }] }, contents: [{ role: 'user', parts: input.images.flatMap((x, i) => [{ text: `第 ${i + 1} 张照片：` }, { inlineData: { mimeType: 'image/jpeg', data: '' } }]) }] });
+  const bits = text.slice(0, -1).split('"data":""').flatMap((t, i) => (i ? ['"data":"', input.images[i - 1], '"', t] : [t]));
+  let next = 0, usedUp = 0, gone = 0, hit;
+  const first = new Promise((r) => { hit = r; });
+  const ask = async (m) => {
+    const left = Math.min(PER_MODEL_TIMEOUT, end - Date.now());
+    try {
+      const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m.name)}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY }, // key 放 header，不放网址
+        body: new Blob([...bits, ',"generationConfig":', JSON.stringify({ temperature: 0, responseMimeType: 'application/json', responseSchema: SCHEMA, thinkingConfig: { thinkingLevel: m.think } }), '}']),
+        signal: AbortSignal.any([stop.signal, AbortSignal.timeout(left)]),
+      });
+      if (!res.ok) { if (res.status === 429 && /PerDay/.test(await res.text())) usedUp++; else if (res.status === 404) gone++; return null; }
+      const data = await res.json();
+      return cleanSlips(JSON.parse(data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('')), input.candidates, input.images.length);
+    } catch { return null; }
+  };
+  const reader = async () => {
+    while (next < models.length && !stop.signal.aborted && end - Date.now() > 1000) {
+      const no = next++, slips = await ask(models[no]);
+      if (slips) { reads.push({ no, strong: models[no].strong, slips }); return hit(); }
+    }
+  };
+  await Promise.race([Promise.all([reader(), reader()]), first.then(() => new Promise((r) => setTimeout(r, input.many ? READ_MORE : 0)))]);
+  stop.abort();
+  if (!reads.length) throw Object.assign(new Error('gemini busy'), { quota: usedUp > 0 && usedUp + gone === models.length });
+  return reads.sort((a, b) => a.no - b.no); // 清单上排前面的（比较准的）先
+}
+
+// ───────── 第一道校验 ─────────
 // 照片上一个格子的位置 [ymin, xmin, ymax, xmax]（0～1000）；不合理就当没有
 const box = (b) => (Array.isArray(b) && b.length === 4 && b.every((v) => Number.isInteger(v) && v >= 0 && v <= 1000) && b[0] < b[2] && b[1] < b[3] ? b : null);
 // 照片上一栏的左右位置 [xmin, xmax]（0～1000）
 const span = (c) => (Array.isArray(c) && c.length === 2 && c.every((v) => Number.isInteger(v) && v >= 0 && v <= 1000) && c[0] < c[1] ? c : null);
-// 单上已经写的金额（可以很大，例如 1212.00）
-const money = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 1e6 ? Math.round(v * 100) / 100 : null);
+// 照写的抄成的数字（「4.0」「1,212.00」）→ 数；逗号可以是小数点；超出范围、有别的字都当看不清
+const written = (v, max) => {
+  const s = String(v ?? '').trim().replace(/,(?=\d{3}(\D|$))/g, '').replace(',', '.');
+  return /^\d{1,6}(\.\d{1,2})?$/.test(s) && Number(s) > 0 && Number(s) <= max ? Number(s) : null;
+};
 
-// 单上写的日期，各种写法（17/11、17-11、17.11、17/11/26、17/11/2026）都整理成「日/月」；看不懂就 null
+// 单上写的日期，各种写法（17/11、17-11、17.11、17/11/26、17/11/2026）→ { date: '日/月', year }；看不懂就都是 null
 export function slipDate(v) {
-  const m = typeof v === 'string' ? /^\s*(\d{1,2})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(?:\d{2}|\d{4}))?\s*$/.exec(v) : null;
-  if (!m) return null;
-  const [d, mo] = [Number(m[1]), Number(m[2])];
-  return d >= 1 && d <= 31 && mo >= 1 && mo <= 12 ? `${d}/${mo}` : null;
+  const m = typeof v === 'string' ? /^\s*(\d{1,2})\s*[/\-.]\s*(\d{1,2})(?:\s*[/\-.]\s*(\d{4}|\d{2}))?\s*$/.exec(v) : null, [d, mo] = m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  return d >= 1 && d <= 31 && mo >= 1 && mo <= 12 ? { date: `${d}/${mo}`, year: m[3] ? slipYear(Number(m[3])) : null } : { date: null, year: null };
 }
 
 // 单上写的年份：26、2026 都算 2026；不像年份就 null（手机再看一次合不合理）
@@ -1187,37 +1178,42 @@ export function slipYear(v) {
   return y >= 2020 && y < 2100 ? y : null;
 }
 
-// 整张单：每一行 + 印好的单号 + 写的日期（日/月）
-export function cleanOcr(out, candidates) {
-  const str = (v, re) => (typeof v === 'string' && re.test(v.trim()) ? v.trim() : null);
-  const hex = (v) => str(v, /^#[0-9a-fA-F]{6}$/);
-  const st = out?.style && typeof out.style === 'object' ? { headerBg: hex(out.style.headerBg), headerText: hex(out.style.headerText), line: hex(out.style.line) } : null;
-  return {
-    lines: cleanLines(out, candidates), slipNo: str(out?.slipNo, /^\d{1,9}$/), date: slipDate(out?.date), year: slipYear(out?.year), boat: str(out?.boat, /^[^\n]{1,20}$/),
-    style: st && (st.headerBg || st.headerText || st.line) ? st : null,
-    writtenTotal: money(out?.writtenTotal), totalBox: box(out?.totalBox),
-    amountCol: span(out?.amountCol), qtyCol: span(out?.qtyCol),
-  };
+// 识别回来的几张单 → 照照片的顺序排好；哪一张没读到就是 null，全部都没有就算失败
+export function cleanSlips(out, candidates, count) {
+  if (!Array.isArray(out?.slips)) throw new Error('bad');
+  const names = new Set(candidates.flatMap((c) => [c.name, ...c.aliases])), slips = Array(count).fill(null);
+  out.slips.forEach((s, i) => { const k = Number.isInteger(s?.photo) ? s.photo - 1 : i; if (k >= 0 && k < count) slips[k] ??= cleanSlip(s, names); });
+  if (!slips.some(Boolean)) throw new Error('bad');
+  return slips;
 }
 
-export function cleanLines(out, candidates) {
-  if (!out || !Array.isArray(out.lines) || out.lines.length > MAX_LINES) throw new Error('bad');
-  const names = new Set(candidates.flatMap((c) => [c.name, ...c.aliases]));
-  return out.lines.map((l) => {
-    if (!l || typeof l !== 'object') throw new Error('bad');
-    const name = typeof l.matchedItemName === 'string' ? l.matchedItemName.trim() : null;
-    const num = (v, max) => (typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= max ? v : null);
-    return {
-      matchedItemName: name && names.has(name) ? name : null,
-      rawText: typeof l.rawText === 'string' ? l.rawText.trim().slice(0, 20) : '',
-      qty: num(l.qty, 999),
-      price: num(l.price, 999.99),
-      confidence: CONF.includes(l.confidence) ? l.confidence : 'low',
-      // 篮子重量：都是合理的数字才留着（前端拿来跟数量核对）
-      parts: Array.isArray(l.parts) && l.parts.length && l.parts.length <= 20 && l.parts.every((x) => num(x, 999) !== null) ? l.parts : null,
-      row: Number.isInteger(l.row) && l.row >= 1 && l.row <= 50 ? l.row : null, // 单上第几行（画面照这个排，方便对着抄）
-      writtenAmount: money(l.writtenAmount), // 船家已经写的金额：跟算的不一样就标红
-      struck: l.struck === true, // 整行划掉的：手机照样列出来给她看，但不算钱
-    };
-  });
+// 一张单。鱼名不在清单里、数字超出范围，都改成 null；手机还会再校验一次
+function cleanSlip(s, names) {
+  if (!Array.isArray(s?.lines) || s.lines.length > MAX_LINES) return null;
+  const str = (v, re) => (typeof v === 'string' && re.test(v.trim()) ? v.trim() : null), hex = (v) => str(v, /^#[0-9a-fA-F]{6}$/);
+  const style = { headerBg: hex(s.headerBg), headerText: hex(s.headerText), line: hex(s.line) };
+  return {
+    lines: s.lines.filter((l) => l && typeof l === 'object').map((l) => {
+      const name = typeof l.name === 'string' ? l.name.trim() : '';
+      return {
+        matchedItemName: names.has(name) ? name : null,
+        rawText: typeof l.raw === 'string' ? l.raw.trim().slice(0, 20) : '',
+        qty: written(l.qty, 999),
+        dot: /[.,]/.test(String(l.qty ?? '')), // 数量有没有写小数点：别行都有、只有这行没有，多半是漏看了
+        price: written(l.price, 999.99),
+        confidence: CONF.includes(l.conf) ? l.conf : 'low',
+        box: box(l.box), // 这一行的数量和单价在照片上哪里（放大给她看）
+        // 篮子重量：都是合理的数字才留着（前端拿来跟数量核对）
+        parts: Array.isArray(l.parts) && l.parts.length && l.parts.length <= 20 && l.parts.every((x) => written(x, 999) !== null) ? l.parts : null,
+        row: Number.isInteger(l.row) && l.row >= 1 && l.row <= 50 ? l.row : null, // 单上第几行（画面照这个排，方便对着抄）
+        writtenAmount: written(l.amount, 999999), // 船家已经写的金额：跟算的不一样就标红
+        struck: l.struck === true, // 整行划掉的：手机照样列出来给她看，但不算钱
+      };
+    }),
+    slipNo: str(s.slipNo, /^\d{1,9}$/), ...slipDate(s.date), boat: str(s.boat, /^[^\n]{1,20}$/),
+    turn: [90, 180, 270].includes(s.turn) ? s.turn : 0, // 照片是横的、倒的：手机转正了再读一次
+    style: style.headerBg || style.headerText || style.line ? style : null,
+    writtenTotal: written(s.writtenTotal, 999999), dateBox: box(s.dateBox), totalBox: box(s.totalBox),
+    amountCol: span(s.amountCol), qtyCol: span(s.qtyCol),
+  };
 }

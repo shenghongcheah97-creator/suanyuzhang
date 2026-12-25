@@ -2,12 +2,12 @@
 // sw.js —— 离线：第一次联网打开时把全部文件存进手机，之后没网也能用
 // 每次部署新版本，请把 VERSION 加 1，手机下次打开就会换新文件
 
-const VERSION = 38;
+const VERSION = 39;
 const CACHE = 'suanyuzhang-v' + VERSION;
 const FILES = [
   './', 'index.html', 'style.css', 'app.js', 'ui.js', 'receipts.js', 'calc.js', 'db.js', 'boats.js',
   'prices.js', 'zip.js', 'ocr.js', 'sync.js', 'manifest.json',
-  'common.js', 'photos.js', 'slip.js', 'pages.js', 'month.js', 'boatpages.js', 'settings.js', 'login.js', 'weather.js', 'pics.js', 'voice.js',
+  'common.js', 'reads.js', 'photos.js', 'batch.js', 'slip.js', 'pages.js', 'month.js', 'boatpages.js', 'settings.js', 'login.js', 'weather.js', 'pics.js', 'voice.js',
   'icon-192.png', 'icon-512.png', 'apple-touch-icon.png',
   'sky.js', 'sky-night.svg', 'boat-day.svg', 'boat-night.svg', 'badge-96.png', 'bird.svg', 'cloud.svg', 'rain.svg', 'bolt.svg',
 ];

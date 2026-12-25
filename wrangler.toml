@@ -8,9 +8,11 @@ compatibility_date = "2026-11-01"
 ALLOWED_ORIGINS = "https://shenghongcheah97-creator.github.io,http://localhost:8000"
 # Google 登录的「OAuth 用户端 ID」（公开的，不是机密），跟 sync.js 里的 GOOGLE_CLIENT_ID 要一样
 GOOGLE_CLIENT_ID = "293554179442-4n0t2tbm69fvasid269p8e3kld2379su.apps.googleusercontent.com"
-# 用哪个 Gemini 模型，可以写几个用逗号隔开：前一个太忙或被停用就自动换下一个
-# Google 会改名、停用旧模型（2026-11 测过：2.5-flash 已停用，3.8-flash 常常太忙），部署前到 AI Studio 确认
-GEMINI_MODEL = "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-flash-lite-latest,gemini-flash-latest,gemini-3.8-flash"
+# 用哪些 Gemini 模型：名字:想多久，用逗号隔开。同时用前面两个各读一次，哪个太忙、停用、次数用完就换下一个
+# 「|」后面的比较会看错（手机会多请她对几格），前面的都用不了才轮到
+# 2026-12-25 用 21 张真单（216 行）比过：hydrogen 错 3 格、helium 错 3 格、3.8-flash 要等 50 秒；以前的 3-flash-preview 和 lite 错很多
+# Google 会改名、停用旧模型，部署前到 AI Studio 确认
+GEMINI_MODEL = "gemini-4-hydrogen:low,gemini-helium:minimal,gemini-3.8-flash:low|gemini-3.6-flash:low,gemini-3.1-flash-lite:minimal,gemini-flash-lite-latest:minimal"
 
 # 手机通知（Web Push）：公开金钥（不是机密），跟 sync.js 的 VAPID_PUBLIC_KEY 要一样；私钥是机密，见下面
 VAPID_PUBLIC_KEY = "BIeeqOW7M4U3jHePWPG8bOH1a7TWivZt7aa7NNhKmLM7JIiWKPystbfO3A5SmX4S9HJg-wCA7aDf1P_agxOrnO8"

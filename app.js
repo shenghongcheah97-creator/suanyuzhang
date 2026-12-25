@@ -1,6 +1,6 @@
 // 【Claude（Anthropic）制作 · 算鱼账 第三版界面】
 // app.js —— 启动、网址对到哪一页、底部按钮、主页、背景里发生的事
-// 每一页在自己的文件：photos 拍照 / slip 核对和手动输入 / pages 看记录和单据 / month 月结 / boatpages 渔船和鱼名 / settings 设定 / login 登录
+// 每一页在自己的文件：photos 拍照 / batch 整批核对 / slip 核对一张、手动输入 / pages 看记录和单据 / month 月结 / boatpages 渔船和鱼名 / settings 设定 / login 登录
 
 import { h, fill, btn, icon, mount, go, redraw, pageMem, startNav, openLayer, toast, showError, installGlobal, fitBar } from './ui.js';
 import { showRM, todayStr, addMonths, monthOf, formatDateCN, weekdayCN, monthShortCN, isRestTime, nightOf } from './calc.js';
@@ -10,7 +10,8 @@ import * as receipts from './receipts.js';
 import * as sync from './sync.js';
 import * as ocr from './ocr.js';
 import { state, readOnly, refreshSettings, refreshIdle, installIdle, busyNow, recordCard } from './common.js';
-import { takePhotos, pickAlbum, onQueueChange, pageBatch, pageShared } from './photos.js';
+import { takePhotos, pickAlbum, onQueueChange, pageShared } from './photos.js';
+import { pageBatch } from './batch.js';
 import { draftPage, startManual, pageConfirm, pageEdit, pageNew } from './slip.js';
 import { pageRecords, pageReceipt, pageSaved, pageDoubts, pageDups, pageTrash, pageConflicts } from './pages.js';
 import { pageMonthly, pageMonth } from './month.js';

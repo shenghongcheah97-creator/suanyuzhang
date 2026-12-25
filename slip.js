@@ -1,5 +1,5 @@
 // 【Claude（Anthropic）制作 · 算鱼账 第三版界面】
-// slip.js —— 一张单：核对拍好的单、手动输入、输入一行、选鱼名、存单
+// slip.js —— 一张单：核对拍好的单、手动输入、输入一行、选鱼名、存单（整批核对在 batch.js，问的方法一样）
 
 import {
   h, btn, icon, fill, go, goBack, closeTo, redraw, topBar, openLayer, confirmDialog, alertDialog, chooseDialog, textPrompt, numberPrompt, keypad, dayButton, toast, undoBar, showError, fitBar,
@@ -12,40 +12,52 @@ import * as receipts from './receipts.js';
 import * as ocr from './ocr.js';
 import * as sync from './sync.js';
 import * as voice from './voice.js';
+import { fishKey } from './reads.js';
 import { state, refreshSettings, deviceLabel, withReopen, photoUrl, showPhoto, slipRows, slipView, boatLabel } from './common.js';
-import { openQueued, openNext, freeDraftSlot, editTouched, newBoat } from './photos.js';
+import { openQueued, freeDraftSlot, editTouched, newBoat } from './photos.js';
 
 // 草稿要回到哪一页：拍照的单、改旧单 → 纸单表格；手动开的新单 → 点鱼名的页面
 export const draftPage = (d) => (d.source === 'photo' || d.editingId ? '#/confirm' : '#/edit');
 const priceOf = async (d, itemId) => (await prices.getPriceAsOf(d.boatId, itemId, d.date))?.priceCents ?? null; // 那张单的日子以前最近的价钱
 
 // ═════════ 日期 ═════════
-// 前后单号是哪一天的；排队里还没存的、同一艘船的单也算
-async function neighbors(d) {
-  const extra = [], boat = await boats.getBoat(d.boatId);
+// 排队里同一艘船的别张单：[{ no, date, sure }]。还没存，也拿来看前后是哪一天
+export async function queueDates(d) {
+  if (d.editingId) return [];
+  const boat = await boats.getBoat(d.boatId), out = [];
   for (const q of await ocr.getQueue()) {
-    if (!q.raw || q.photoId === d.photoId) continue;
-    const m = ocr.slipMeta(q.raw);
-    if (m.no && m.date && m.boat && boat && boats.boatMatchesText(boat, m.boat)) extra.push({ no: m.no, date: m.date });
+    if (q.photoId === d.photoId) continue;
+    if (q.draft) { if (q.draft.boatId === d.boatId) out.push(dayOf(q.draft)); continue; }
+    const m = q.raw ? ocr.slipMeta(q.raw) : {};
+    if (m.no && m.date && boats.boatMatchesText(boat, m.boat)) out.push({ no: m.no, date: m.date });
   }
-  return receipts.neighborDates(d.boatId, d.no, d.editingId, extra);
+  return out;
 }
-// 单上没写日期：先用单号排（单簿的号是照日子排的）；排得出就填上，核对时请她对一下
-export async function autoDateByNo(d) {
-  if (!d?.dateUnset || !d.boatId) return false;
-  const { prev, next } = await neighbors(d);
-  const g = receipts.guessDateByNo(d.no, prev, next, addDays);
-  if (!g) return false;
-  Object.assign(d, { date: g, dateUnset: false, dateFromPhoto: false, dateByNo: { prev, next, forNo: String(d.no) } });
+// 给别张单参考的日期：还没选、照单号推出来的不算；sure = 她看过了
+export const dayOf = (d) => ({ no: d.no, date: d.dateUnset || d.dateByNo ? null : d.date, sure: !!d.ok?.date });
+// 日期还不一定的，看前后单号（单簿的号是照日子用的）：
+//   单上没写 → 推得出就填上，核对时请她对一下；两次看到的不一样、只有一个排得进前后两张中间 → 就是那个，不用问
+export async function autoDate(d, others = null) {
+  if (!d?.boatId || !(d.dateUnset || d.date2)) return;
+  const { prev, next } = await receipts.neighborDates(d.boatId, d.no, d.editingId, others || await queueDates(d));
+  if (d.dateUnset) {
+    const g = receipts.guessDateByNo(d.no, prev, next, addDays);
+    if (!g) return;
+    Object.assign(d, { date: g, dateUnset: false, dateFromPhoto: false, dateByNo: { prev, next, forNo: String(d.no) } });
+  } else {
+    const fits = (v) => (!prev || v >= prev.date) && (!next || v <= next.date);
+    if (fits(d.date) === fits(d.date2)) return;
+    if (!fits(d.date)) d.date = d.date2;
+    d.date2 = null;
+  }
   await followDate(d);
-  return true;
 }
 // 换了日期：跟着「上次的价」走的那几行，换成那一天以前的价钱；单上写的、自己打的不动。回传换了几行
 async function followDate(d) {
-  const diffs = [];
-  for (const l of d.lines) {
+  const diffs = [], hists = await Promise.all(d.lines.map((l) => (l.itemId ? priceOf(d, l.itemId) : null)));
+  for (const [i, l] of d.lines.entries()) {
     if (!l.itemId) continue;
-    const hist = await priceOf(d, l.itemId);
+    const hist = hists[i];
     if (l.confidence) l.histCents = hist;
     if (l.priceSrc === 'hist' && hist != null && hist !== l.priceCents) diffs.push([l, hist]);
   }
@@ -57,7 +69,7 @@ async function followDate(d) {
   return diffs.length;
 }
 async function setDay(d, v) {
-  Object.assign(d, { date: v, dateUnset: false, dateFromPhoto: false, dateByNo: null, ok: { ...d.ok, date: 1 } });
+  Object.assign(d, { date: v, date2: null, dateUnset: false, dateFromPhoto: false, dateByNo: null, ok: { ...d.ok, date: 1 } });
   const n = await followDate(d);
   if (n) toast(`有 ${n} 行换成那天以前的价钱`);
 }
@@ -141,9 +153,19 @@ export async function addFish(boatId, name) {
     return it;
   } catch (e) { showError(e); return null; }
 }
+// 单上写的字 → 新鱼名怎么写：「目力」两个字写得近，会被认成「助」
+const newName = (raw) => ocr.cleanFishName(raw).replace(/助/g, '目力');
+// 这一行的鱼名还没有记过，要新增
+export const unnamed = (l) => !l.aside && !l.itemId && !l.also?.fish && !!newName(l.rawText);
+// 别张单刚刚加过的鱼名：这张也写一样的就接上
+export async function linkNames(d) {
+  if (!d.lines.some(unnamed)) return;
+  const items = await boats.listItems(d.boatId);
+  for (const l of d.lines) { const it = unnamed(l) && boats.findItemByText(items, newName(l.rawText)); if (it) await setFish([d], l, it, { quiet: true }); }
+}
 // 让她选是哪条鱼；单上写的字可以一按就新增。回传 鱼 / 'delete'（删掉这一行）/ null（取消）
-async function chooseItem(boatId, rawText = '', { canDelete = false, from = '单上写' } = {}) {
-  const items = await boats.listItems(boatId, { byUsage: true }), word = ocr.cleanFishName(rawText);
+async function chooseItem(boatId, rawText = '', { canDelete = false, from = '单上写', pic = null } = {}) {
+  const items = await boats.listItems(boatId, { byUsage: true }), word = newName(rawText);
   if (word) { const share = (i) => [...word].filter((c) => i.name.includes(c)).length; items.sort((a, b) => share(b) - share(a)); } // 有同一个字的排前面
   const NEW = 'new', WRITE = 'write';
   const v = await new Promise((res) => {
@@ -152,7 +174,7 @@ async function chooseItem(boatId, rawText = '', { canDelete = false, from = '单
     const search = items.length > 9 ? h('input', { type: 'search', class: 'big-input', placeholder: '找鱼名（打 1 个字就行）', autocomplete: 'off', oninput: () => g.paint() }) : null;
     const g = fishGrid(word ? items.map((i) => ({ ...i, usageCount: 0 })) : items, done, { getQuery: () => search?.value.trim() });
     const close = openLayer([
-      h('h2', { class: 'dlg-title' }, rawText ? `${from}「${rawText}」，是哪种鱼？` : '是哪种鱼？'),
+      h('h2', { class: 'dlg-title' }, rawText ? `${from}「${rawText}」，是哪种鱼？` : '是哪种鱼？'), pic,
       word && !items.some((i) => i.name === word) ? btn(`＋ 新增「${word}」`, () => done(NEW), 'primary') : null,
       search, g.el,
       h('div', { class: 'row2' }, btn([icon('pencil'), '自己写'], () => done(WRITE), 'plain'), canDelete ? btn([icon('trash'), '删掉这行'], () => done('delete'), 'danger-outline') : btn('取消', () => close(), 'plain')),
@@ -164,15 +186,56 @@ async function chooseItem(boatId, rawText = '', { canDelete = false, from = '单
   if (!name) return null;
   return boats.findItemByText(items, name) || addFish(boatId, name);
 }
-// 这一行是这种鱼；单上同样写法、也还没认出来的别行一起改，不用一行行选
-async function setFish(d, l, item) {
-  const word = ocr.cleanFishName(l.rawText), was = l.itemId, usual = (await receipts.usualQty(d.boatId)).get(item.id) || null, hist = await priceOf(d, item.id);
-  const same = word ? d.lines.filter((x) => x !== l && !x.checked && ocr.cleanFishName(x.rawText) === word && (!x.itemId || (x.itemId === was && x.nameGuess))) : [];
-  for (const x of [l, ...same]) {
-    receipts.relinkLine(x, item, hist, usual);
-    x.ok = { ...x.ok, name: 1 };
+// 这一行是这种鱼；ds（同一批、同一艘船的草稿）里同样写法、也还没对过的别行一起改，不用一行行选。回传改到的草稿
+async function setFish(ds, l, item, { quiet = false } = {}) {
+  const key = newName(l.rawText) && fishKey(l.rawText), was = l.itemId;
+  const same = (x) => x === l || (key && x.rawText && !x.checked && !x.also?.fish && fishKey(x.rawText) === key && (!x.itemId || (x.itemId === was && x.nameGuess)));
+  const hits = ds.map((d) => [d, d.lines.filter(same)]).filter(([, ls]) => ls.length), n = hits.reduce((s, [, ls]) => s + ls.length, 0);
+  for (const [d, ls] of hits) {
+    const usual = (await receipts.usualQty(d.boatId)).get(item.id) || null, hist = await priceOf(d, item.id);
+    for (const x of ls) {
+      if (x.itemId !== item.id) receipts.relinkLine(x, item, hist, usual); // 本来就是这条鱼（她说「对」）：公斤、单价不动
+      receipts.answered(x, { cell: 'name' });
+      if (x.also?.fish) receipts.answered(x, { flag: 'fish' });
+    }
   }
-  if (same.length) toast(`另外 ${same.length} 行也写「${word}」，一起改成「${item.name}」`);
+  if (n > 1 && !quiet && item.name !== newName(l.rawText)) toast(`另外 ${n - 1} 行也写「${newName(l.rawText)}」，一起改成「${item.name}」`);
+  return hits.map(([d]) => d);
+}
+const apart = new Set(); // 她说过「不是同一种」的两个新鱼名：不用反过来再问一次
+const pairOf = (a, b) => [a, b].sort().join('|');
+// 还没有记过的鱼名：同一艘船、同样写法的合成一种，最后一次全部加进去；跟已经有的很像的先单独问
+export async function nameTodos(ds, changed) {
+  const out = [], kinds = new Map();
+  for (const d of ds) for (const l of d.lines) {
+    const name = newName(l.rawText), key = `${d.boatId}|${fishKey(name)}`;
+    if (unnamed(l) && !kinds.has(key)) kinds.set(key, { key, d, l, name });
+  }
+  for (const boatId of new Set([...kinds.values()].map((k) => k.d.boatId))) {
+    const items = await boats.listItems(boatId), mine = ds.filter((d) => d.boatId === boatId), fresh = [];
+    for (const k of kinds.values()) {
+      if (k.d.boatId !== boatId) continue;
+      const use = async (it) => { if (it) await changed(await setFish(mine, k.l, it.id ? it : (await boats.ensureItems(boatId, [it.name])).get(it.name))); };
+      const add = [`新增「${k.name}」`, () => use({ name: k.name }), 'primary'];
+      const pick = async () => use(await chooseItem(boatId, k.l.rawText, { pic: linePic(k.d, k.l, 'name', await photoUrl(k.d.photoId)) }));
+      const near = boats.similarItems([...items, ...fresh.map((x) => ({ name: x.name, aliases: [], active: 1 }))], k.name).filter((i) => !apart.has(pairOf(i.name, k.name))).slice(0, 2);
+      const ask = (text, acts) => ({ key: 'name|' + k.key, where: 'line', d: k.d, idx: k.d.lines.indexOf(k.l), cell: 'name', level: 'red', title: `新鱼名「${k.name}」`, text, area: lineArea(k.d, k.l, 'name'), acts: [...acts, ['选别的鱼', pick]] });
+      if (near.length) out.push(ask(`跟${near.map((i) => `「${i.name}」`).join('、')}很像，是同一种吗？`, [...near.map((i) => [`是，用「${i.name}」`, () => use(i), 'yes-btn']), ['不是，' + add[0], () => { for (const i of near) apart.add(pairOf(i.name, k.name)); return add[1](); }, 'yes-btn']]));
+      else fresh.push({ ...k, pick, one: ask('以前没有记过这种鱼，要加进去吗？', [add]) });
+    }
+    if (fresh.length < 2) { out.push(...fresh.map((k) => k.one)); continue; }
+    out.push({
+      key: 'names|' + boatId, where: 'names', d: fresh[0].d, level: 'red', title: `${fresh.length} 种新鱼名`, text: '以前没有记过这几种鱼。字不对的点一下改，都对就一次加进去。',
+      chips: fresh.map((k) => [k.name, k.pick]),
+      acts: [['全部加进去', async () => {
+        const made = await boats.ensureItems(boatId, fresh.map((k) => k.name)), hit = new Set();
+        for (const k of fresh) for (const d of await setFish(mine, k.l, made.get(k.name), { quiet: true })) hit.add(d);
+        toast(`加了 ${fresh.length} 种鱼`);
+        await changed([...hit]);
+      }, 'primary big']],
+    });
+  }
+  return out;
 }
 
 // ═════════ 换船 ═════════
@@ -187,8 +250,9 @@ async function changeBoat(d) {
     b = await newBoat(name);
   }
   // 刚才教错了船号、或刚刚多开了一艘船：收回来
-  if (d.taught && d.taught !== b.id) await boats.setBoatCode(d.taught, '');
-  if (d.made && d.made !== b.id && !(await db.receiptsOfBoat(d.made)).length) await boats.deleteBoat(d.made);
+  const others = (await ocr.getQueue()).filter((q) => q.draft && q.photoId !== d.photoId).map((q) => q.draft.boatId); // 同一批别张还在用那艘船：不收
+  if (d.taught && d.taught !== b.id && !others.includes(d.taught)) await boats.setBoatCode(d.taught, '');
+  if (d.made && d.made !== b.id && !others.includes(d.made) && !(await db.receiptsOfBoat(d.made)).length) await boats.deleteBoat(d.made);
   d.taught = d.made = null;
   const missing = await ocr.moveDraft(d, b);
   if (missing.length && await confirmDialog({ title: `「${b.name}」还没有这几种鱼`, text: missing.join('、'), ok: '加进去', cancel: '我自己选' })) {
@@ -205,25 +269,61 @@ async function changeBoat(d) {
   return true;
 }
 
-// ═════════ 那一行的照片 ═════════
-// 照片上的格子量得准才有。左右可以滑，先停在要看的那一格
-function rowStrip(d, l, cell, url) {
-  const b = url && d.grid?.v === 2 && Number.isInteger(l?.row) ? d.grid.rows[l.row - 1] : null;
+// ═════════ 那一格的照片 ═════════
+// 这一行在照片上哪里 [上, 左, 下, 右]：上下用量好的格子（照片斜了，左边和右边高低不同），左右用识别给的；没有量到就只用识别给的，都没有就是 null
+function lineArea(d, l, cell) {
+  const g = d.grid?.v === 2 && Number.isInteger(l?.row) ? d.grid.rows[l.row - 1] : null, b = l?.box || (g && [g[0], d.grid.q ?? Math.max(0, g[1] - 300), g[2], g[3]]);
   if (!b) return null;
-  const img = h('img', { src: url, alt: `第 ${l.row} 行的照片` }), box = h('div', { class: 'strip' }, img);
+  const [x0, x1] = cell === 'name' ? [0, b[1]] : cell === 'row' ? [0, b[3]] : cell === 'amt' ? [b[1], 1000] : [b[1], b[3]];
+  const [y0, y1] = g ? [g[0], g[2]].map((y) => y + (d.grid.t || 0) * ((x0 + x1 - g[1] - g[3]) / 2)) : [b[0], b[2]];
+  return [y0, x0, y1, x1];
+}
+// 照片上的一小块，放大给她看：左右可以滑，点一下看整张
+function photoPart(url, [top, left, bottom, right]) {
+  const img = h('img', { src: url, alt: '单上这一格' }), box = h('div', { class: 'strip', onclick: () => showPhoto(url) }, img);
   const fit = () => {
     const W = img.naturalWidth, H = img.naturalHeight, vw = box.clientWidth, vh = box.clientHeight;
     if (!W || !vw) return;
-    let f = vh / (((b[2] - b[0]) / 1000) * H * 1.9); // 上下各多露半行：单拍歪一点也看得到
-    const from = cell === 'name' ? 0 : d.grid.q ?? b[1] - 300;
-    f = Math.max(f * 0.7, Math.min(f, vw / (((b[1] - from) / 1000) * W))); // 数量和价目尽量一起看得到
+    const most = vh / (((bottom - top) / 1000) * H * 1.9); // 上下各多露半行：单拍歪一点也看得到
+    const f = Math.max(most * 0.7, Math.min(most, vw / (((right - left) / 1000) * W * 1.1))); // 整块尽量一起看得到
     img.style.width = `${W * f}px`;
-    img.style.marginTop = `${vh / 2 - (((b[0] + b[2]) / 2000) * H) * f}px`;
-    box.scrollLeft = cell === 'name' ? 0 : (from / 1000) * W * f - 6;
+    img.style.marginTop = `${vh / 2 - ((top + bottom) / 2000) * H * f}px`;
+    box.scrollLeft = Math.min((left / 1000) * W * f - 6, ((left + right) / 2000) * W * f - vw / 2);
   };
   img.addEventListener('load', fit);
   requestAnimationFrame(fit);
   return box;
+}
+const linePic = (d, l, cell, url) => { const a = url && lineArea(d, l, cell); return a ? photoPart(url, a) : null; };
+
+// ═════════ 问问题的那一条 ═════════
+// 换了一题（或换成「存」）的头 0.4 秒不理：连按两下，第二下才不会把下一题也答掉；同一颗按钮做完之前再按也不理
+const shown = {}; // 哪个位置（问题 / 存）现在是哪一题、什么时候换上来的
+export function calm(key, place = 'ask') {
+  if (shown[place]?.key !== key) shown[place] = { key, at: performance.now() };
+  let busy = false;
+  return (run) => async () => {
+    if (busy || performance.now() - shown[place].at < 400) return;
+    busy = true;
+    try { await run(); } finally { busy = false; }
+  };
+}
+// 一次问一处：什么地方、什么问题、那一格的放大照片、一按就好的按钮。left 还有几处；skip 右上角的小字按钮
+//   x = { key, title, text, level, area 照片上哪里, chips / acts [[字, 做什么, 样子]], day 选别的日子 }
+export function askPanel(bar, x, { url, left, skip = null }) {
+  const acts = x.acts.filter(Boolean), safe = calm(x.key), count = left > 1 ? `还有 ${left} 处` : '最后 1 处';
+  const sig = x.area && bar.isConnected ? JSON.stringify([x.key, x.idx, x.title, x.text, acts.map((a) => a[0]), !!skip]) : null;
+  const old = bar.querySelector('.p-count');
+  if (sig && old && bar.sig === sig) { old.textContent = count; return; } // 同一题：只换「还有几处」，照片不要闪
+  bar.sig = sig;
+  const pic = url && x.area ? photoPart(url, x.area) : null;
+  if (url && !pic && !x.chips) acts.push(['照片', () => showPhoto(url), 'p-pic']);
+  fill(bar,
+    h('div', { class: 'p-top' }, h('b', null, x.title), h('div', { class: 'p-side' }, h('span', { class: 'p-count' }, count), skip)),
+    x.text ? h('p', { class: 'p-text' + (x.level === 'red' ? ' red' : '') }, x.text) : null,
+    x.chips ? h('div', { class: 'chips' }, x.chips.map(([label, run]) => btn(label, safe(run), 'chip'))) : null,
+    pic,
+    h('div', { class: 'p-acts' }, acts.map(([label, run, cls = 'plain']) => btn(label, safe(run), cls)), x.day ? dayButton('别的日子', '', x.day) : null));
 }
 
 // ═════════ 输入一行 ═════════
@@ -310,7 +410,7 @@ function lineEditor(d, item, l0, { hist, usual, field, heard, url }, done) {
     let l = l0;
     if (l0) {
       delete l0.maybeSub;
-      receipts.patchLine(l0, { ...extra, qtyMilli: q, priceCents: p, checked: true, aside: 0, autoAside: null, ...(l0.confidence ? { histCents: hist } : {}) });
+      receipts.patchLine(l0, { ...extra, qtyMilli: q, priceCents: p, checked: true, aside: 0, autoAside: null, struck: 0, ...(l0.confidence ? { histCents: hist } : {}) });
     } else {
       l = receipts.makeLine(item, q, p, extra);
       d.lines.push(l);
@@ -324,7 +424,7 @@ function lineEditor(d, item, l0, { hist, usual, field, heard, url }, done) {
     if (!it || it.id === item.id) return;
     item = it;
     hist = await priceOf(d, it.id);
-    if (l0) { await setFish(d, l0, it); if (src !== 'typed') { f.price = { str: l0.priceCents ? formatRM(l0.priceCents) : '', fresh: !!l0.priceCents }; src = l0.priceSrc ?? null; } } else if (src !== 'typed') { f.price = { str: hist ? formatRM(hist) : '', fresh: !!hist }; src = hist != null ? 'hist' : null; }
+    if (l0) { await setFish([d], l0, it); if (src !== 'typed') { f.price = { str: l0.priceCents ? formatRM(l0.priceCents) : '', fresh: !!l0.priceCents }; src = l0.priceSrc ?? null; } } else if (src !== 'typed') { f.price = { str: hist ? formatRM(hist) : '', fresh: !!hist }; src = hist != null ? 'hist' : null; }
     dirty = true;
     paint();
   };
@@ -362,7 +462,7 @@ function lineEditor(d, item, l0, { hist, usual, field, heard, url }, done) {
       btn([nameEl, h('span', { class: 'le-swap' }, '换')], swap, 'plain le-name-btn'),
       voice.canListen() ? h('button', { type: 'button', class: 'btn plain le-ic', 'aria-label': '用说的', onclick: say }, icon('mic')) : null,
       l0 ? h('button', { type: 'button', class: 'btn danger-outline le-ic', 'aria-label': '删掉这一行', onclick: remove }, icon('trash')) : null),
-    l0 ? rowStrip(d, l0, 'qty', url) : null,
+    l0 ? linePic(d, l0, 'qty', url) : null,
     h('div', { class: 'row2 le-fields' }, qtyBox, priceBox),
     h('div', { class: 'le-mid' }, amountEl, plus),
     msg, kp,
@@ -373,10 +473,10 @@ function lineEditor(d, item, l0, { hist, usual, field, heard, url }, done) {
 // 删掉一行：不用先问，下面给她撤销
 function undoLine(d, l, i) {
   undoBar(`删掉了「${l.itemName}」这一行`, async () => {
+    const put = (x) => { x.lines.splice(Math.min(i, x.lines.length), 0, l); return x; };
     const cur = await receipts.loadDraft();
-    if (cur?.draftId !== d.draftId) return;
-    cur.lines.splice(Math.min(i, cur.lines.length), 0, l);
-    await receipts.saveDraft(cur);
+    if (cur?.draftId === d.draftId) await receipts.saveDraft(put(cur));
+    else { const q = (await ocr.getQueue()).find((x) => x.draft?.draftId === d.draftId); if (!q) return; await ocr.setQueueDrafts([put(q.draft)]); }
     redraw();
   });
 }
@@ -402,7 +502,7 @@ async function saveSlip(d, wait = null) {
     document.body.classList.remove('saving');
   }
 }
-// 存好了：还有照片就接着下一张；都做完了给她看这张（或这一批），可以马上发给船家
+// 存好了：还有别张就回到整批那一页；都做完了给她看这张（或这一批），可以马上发给船家
 async function afterSave(r, d) {
   if (r.photoId) await ocr.removeFromQueue(r.photoId);
   await refreshSettings();
@@ -411,12 +511,10 @@ async function afterSave(r, d) {
   if (d.editingId) { toast(`改好了　RM ${showRM(r.totalCents)}`); return closeTo('#/receipt/' + r.id); }
   toast(`存好了　RM ${showRM(r.totalCents)}`);
   if (!d.photoId) { state.just = [r.id]; return go('#/receipt/' + r.id, { level: 1 }); }
-  state.run += 1;
   state.just = [...state.just.filter((id) => id !== r.id), r.id];
   if (d.clean && !d.touched && state.settings?.autoSave == null) await offerAuto();
-  if (await openNext()) return;
-  state.run = 0;
-  if (state.just.length > 1) go('#/saved/just', { level: 1 }); else go('#/receipt/' + r.id, { level: 1 });
+  if ((await ocr.getQueue()).length) return closeTo('#/batch');
+  go(state.just.length > 1 ? '#/saved/just' : '#/receipt/' + r.id, { level: 1 });
 }
 // 只问一次：这张什么都不用改，以后这种要不要自动存
 async function offerAuto() {
@@ -431,18 +529,146 @@ export async function editReceipt(r) {
   go('#/confirm');
 }
 // 不要这张单：照片从清单拿掉（照片本身还在）；撤销就拿回来
-async function dropSlip(d) {
-  const q = d.photoId ? (await ocr.getQueue()).find((x) => x.photoId === d.photoId) : null;
-  await receipts.clearDraft();
+export async function dropSlip(d) {
+  const q = d.photoId ? (await ocr.getQueue()).find((x) => x.photoId === d.photoId) : null, batch = location.hash === '#/batch';
+  if (!batch) await receipts.clearDraft();
   if (q) await ocr.removeFromQueue(q.photoId);
   undoBar('这张单不要了', async () => {
-    if (q) { await ocr.addToQueue(q.photoId, { ...q, draft: d }); await openQueued(q); return; }
+    if (q) { await ocr.addToQueue(q.photoId, { ...q, draft: d }); return location.hash === '#/batch' ? redraw() : openQueued(q); }
     if (!(await freeDraftSlot())) return;
     await receipts.saveDraft(d);
     go(draftPage(d), { fresh: true });
   });
-  if (q && await openNext()) return;
+  if (batch) return redraw();
+  if (q && (await ocr.getQueue()).length) return closeTo('#/batch');
   go('#/home');
+}
+
+// ═════════ 一张单要看的地方 ═════════
+// 核对一张、整批核对（batch.js）都用这一份，问的、按的都一样
+//   changed([改过的草稿]) 存起来、重画；drop(d) 这张不要了；open() 打开整张来看（整批核对才有）；orig 改的是哪张旧单
+//   others() 同一艘船、还没存的别张单 [{ no, date, sure, before }]：before = 同一批排在前面的，单号不能一样
+//   ds() 同一艘船的草稿：同样写法的鱼名一起改
+export function slipDesk(d, { changed, drop, open = null, url = null, orig = null, others = () => [], ds = () => [d] }) {
+  const isNew = !d.editingId, save = () => changed([d]);
+  const okay = (what) => { d.ok = { ...d.ok, [what]: 1 }; return save(); };
+  const lineDone = (kind, l, i) => { if (kind === 'del') undoLine(d, l, i); return save(); };
+  const cut = (idx) => lineDone('del', d.lines.splice(idx, 1)[0], idx);
+  const pick = async (l, item) => { if (item) await changed(await setFish(ds(), l, item)); };
+  const setNo = async (v) => {
+    Object.assign(d, { no: v, no2: null });
+    if (d.dateByNo && d.dateByNo.forNo !== v) Object.assign(d, { dateUnset: true, dateByNo: null }); // 日期是照单号排的：重排
+    await autoDate(d, others());
+    return okay('no');
+  };
+  const changeNo = async () => { const v = await numberPrompt({ title: '单号', value: d.no }); if (v !== null) await setNo(v); };
+  const pickDay = async (v) => { if (v) { await setDay(d, v); await save(); } };
+  const onHead = async (what) => {
+    if (what === 'no') return changeNo();
+    if (what === 'date') return pickDay(await askDay(d));
+    if (await changeBoat(d)) await save();
+  };
+  const onCell = async (idx, what) => {
+    const l = d.lines[idx];
+    if (l.aside) {
+      const v = await chooseDialog({ title: `「${l.itemName}」这行没有算进总数`, options: [{ label: '要算进去', value: 'in' }, { label: '删掉这一行', value: 'del' }] });
+      if (v === 'in') { receipts.patchLine(l, { aside: 0, autoAside: null, struck: 0 }); return save(); }
+      return v === 'del' ? cut(idx) : null;
+    }
+    if (what !== 'name') return openLine(d, { idx, field: what, url }, lineDone);
+    const it = await chooseItem(d.boatId, l.rawText || '', { canDelete: true, pic: linePic(d, l, 'name', url) });
+    return it === 'delete' ? cut(idx) : pick(l, it);
+  };
+  const addLine = async () => { const it = await chooseItem(d.boatId); if (it) openLine(d, { item: it }, lineDone); };
+
+  // ── 要她看的地方，照顺序：[{ key, d, where: no/date/line/total/solo, idx, cell, level, title, text, area 照片上哪里, acts, day }] ──
+  async function findTodo() {
+    const out = [], ok = d.ok || {}, sum = sumTotal(d.lines), today = todayStr(), extra = others(), no = normNo(d.no), n = Number(d.no);
+    const add = (x) => out.push({ key: [d.draftId, x.where, x.id].join('|'), d, ...x });
+
+    const same = await receipts.findSameNo(d.boatId, d.no, d.editingId);
+    if (same && (!orig || normNo(orig.no) !== no || orig.boatId !== d.boatId)) { // 旧资料里早就重复的不挡
+      const twin = isNew && (same.date === d.date || same.totalCents === sum);
+      add({ where: 'no', level: 'red', title: `单号 ${d.no}`, text: `${twin ? '这张单存过了' : '已经有这个单号的单'}：${formatDateCN(same.date)}，RM ${showRM(same.totalCents)}`,
+        acts: [isNew && ['同一张，不用再存', () => drop(d), 'primary'], ['看那张', () => go('#/receipt/' + same.id)], ['改单号', changeNo]] });
+    } else if (no && extra.some((x) => x.before && normNo(x.no) === no)) {
+      add({ where: 'no', level: 'red', title: `单号 ${d.no}`, text: '这一批有两张都是这个单号，是同一张拍了两次吗？', acts: [['同一张，拿掉', () => drop(d), 'primary'], ['改单号', changeNo]] });
+    } else if (isNew && !ok.no) {
+      const far = d.noFromPhoto ? await receipts.farNo(d.boatId, d.no, extra.map((x) => x.no)) : null;
+      if (d.no2) add({ where: 'no', level: 'strong', title: '单号', text: `单号看成 ${d.no} 或 ${d.no2}，单上写哪个？`, acts: [...[d.no, d.no2].map((v) => [v, () => setNo(v), 'yes-btn']), ['自己改', changeNo]] });
+      else if (!d.noFromPhoto || far) add({ where: 'no', level: 'strong', title: '单号', text: far ? `单号 ${d.no} 跟最近的 ${far} 差很远，是不是看错了？` : `单上的单号看不清，先填 ${d.no}`, acts: [['没错', () => okay('no'), 'yes-btn'], ['改单号', changeNo]] });
+    }
+
+    if (d.dateUnset) {
+      const { prev, next } = await receipts.neighborDates(d.boatId, d.no, d.editingId, extra), days = receipts.datesBetween(prev, next, addDays), acts = [];
+      const put = (v, why) => { if (v && acts.length < 3 && !acts.some((a) => a.v === v)) acts.push(Object.assign([`${formatDateCN(v)}（${why}）`, () => pickDay(v)], { v })); };
+      if (days.length && days.length <= 3) days.forEach((v) => put(v, '照单号'));
+      else { put(prev?.date, '跟前一张同一天'); put(next?.date, '跟后一张同一天'); }
+      put(d.shotDate, '拍照那天');
+      put(today, '今天');
+      put(addDays(today, -1), '昨天');
+      add({ where: 'date', level: 'red', title: '日期', text: '单上没写日期。看一下纸单，是哪一天的？', acts, day: pickDay });
+    } else if (isNew && !ok.date) {
+      // 单号是照日子用的：跟前后几张排起来不顺的，才问她
+      const near = await receipts.nearDates(d.boatId, d.no, null, extra), odd = receipts.oddDates([...near, { no: String(d.no), n, date: d.date }].sort((a, b) => a.n - b.n));
+      const good = near.filter((x) => !odd.has(x.no)), prev = good.filter((x) => x.n < n).at(-1), next = good.find((x) => x.n > n);
+      const b = d.dateByNo, days = receipts.datesBetween(prev, next, addDays), wrong = odd.has(String(d.no));
+      const day = formatDateCN(d.date), said = (x) => `${x.no} 是 ${formatDateCN(x.date)}`;
+      const why = b ? `单上没写日期，照单号排是 ${day}（${said(b.prev)}，${said(b.next)}）`
+        : d.date2 ? `日期看成 ${day} 或 ${formatDateCN(d.date2)}，单上写哪个？`
+          : !d.dateFromPhoto ? '' : d.date > today ? `日期看成 ${day}，比今天还晚`
+            : wrong ? `日期看成 ${day}，可是 ${[prev, next].filter(Boolean).map(said).join('，')}`
+              : d.date < addDays(today, -35) && !near.some((x) => x.date >= addDays(d.date, -31) && x.date <= addDays(d.date, 31)) ? `日期看成 ${day}，是一个多月以前` : '';
+      const list = [d.date, d.date2, ...(days.length <= 3 ? days : []), ...(wrong && !days.length ? [prev?.date, next?.date] : [])];
+      if (why) add({ where: 'date', level: 'strong', title: '日期', text: why, area: d.dateBox, day: pickDay, acts: [...new Set(list.filter(Boolean))].sort().map((v) => [formatDateCN(v) + (v === d.date && !d.date2 ? '，没错' : ''), () => pickDay(v), 'yes-btn']) });
+    }
+
+    const sure = receipts.totalProven(d), rowNo = new Map(slipRows(d.lines).map((r) => [r.idx, r.no]));
+    for (const idx of d.lines.map((_, i) => i).sort((a, b) => rowNo.get(a) - rowNo.get(b))) {
+      const l = d.lines[idx];
+      for (const x of receipts.lineIssues(l, sure)) {
+        if (x.level === 'weak' || (x.cell === 'name' && unnamed(l))) continue; // 没记过的鱼名留到最后一起问（nameTodos）
+        const guess = x.cell === 'name' && !x.flag && l.itemId; // 同样猜的鱼名，整批只问一次
+        add({ where: 'line', id: [l.lineId, x.cell, x.flag], ...(guess ? { key: ['guess', d.boatId, fishKey(l.rawText), l.itemId].join('|') } : {}),
+          idx, cell: x.cell, level: x.level, title: `第 ${rowNo.get(idx)} 行 ${l.itemName}`, text: x.text, area: lineArea(d, l, x.cell), acts: lineActs(l, idx, x) });
+      }
+    }
+    const w = d.writtenTotalCents;
+    if (w != null && w !== sum && !ok.total) add({ where: 'total', level: 'strong', title: '总计', text: `船家写 ${showRM(w)}，算出来 ${showRM(sum)}，差 ${showRM(Math.abs(w - sum))}`, area: d.totalBox, acts: [['照算出来的', () => okay('total'), 'yes-btn']] });
+    if (isNew && d.solo && !ok.solo && !sure) {
+      add({ where: 'solo', level: 'strong', title: '整张对一下', text: '这张只认了一次字，没有第二次可以对，可能有看错的。请对着照片看一遍。', acts: [open && ['打开来对', open, 'primary'], [open ? '不用对' : '对过了', () => okay('solo'), open ? 'plain' : 'yes-btn']] });
+    }
+    return out;
+  }
+  // 两次看到的鱼名不一样，她选了一个：记过的就是那条鱼；没记过的，跟别的新鱼名最后一起加
+  const takeFish = async (l, f) => {
+    l.rawText = f.rawText; // 只有对的那个写法才记成别名
+    if (f.itemId) return pick(l, { id: f.itemId, name: f.itemName });
+    receipts.relinkLine(l, null);
+    receipts.answered(l, { flag: 'fish' });
+    return save();
+  };
+  function lineActs(l, idx, x) {
+    const done = (patch) => () => {
+      const hit = new Set([d]);
+      if (patch) receipts.patchLine(l, patch);
+      else if (x.cell === 'price') for (const e of ds()) for (const y of e.lines) { // 她说这个价钱没错：同一批里同一种鱼，也拿这个价来比
+        if (y !== l && y.itemId === l.itemId && y.priceSrc === 'slip' && y.histCents === l.histCents) { y.histCents = l.priceCents; hit.add(e); }
+      }
+      receipts.answered(l, x);
+      return changed([...hit]);
+    };
+    const fixes = x.fixes.map((f) => [f.label, f.drop ? () => cut(idx) : f.fish ? () => takeFish(l, f.fish) : done(f.patch), x.yes === null ? 'yes-btn' : 'primary']); // 两个里面选一个：两颗一样大
+    const yes = x.yes && [x.yes, x.cell === 'name' ? () => pick(l, { id: l.itemId, name: l.itemName }) : done(), 'yes-btn'];
+    if (x.cell === 'name') return [...fixes, l.itemId && yes, [l.itemId || fixes.length ? '选别的鱼' : '选鱼名', () => onCell(idx, 'name'), l.itemId || fixes.length ? 'plain' : 'primary']];
+    if (x.cell === 'row') return x.flag === 'only' ? [yes, ...fixes] : [...fixes, yes]; // 最可能对的放前面
+    if (x.level === 'red') { // 别行都写了单价、只有这行没写：多半是小计或划掉的，「不算」放前面
+      const no = x.cell === 'price' && l.blankPrice, put = [x.cell === 'qty' ? '填公斤' : '填单价', () => onCell(idx, x.cell), no ? 'plain' : 'primary'], skip = ['这行不算', done({ aside: 1 }), no ? 'primary' : 'plain'];
+      return no ? [skip, put] : [put, skip];
+    }
+    return [...fixes, yes, ['自己改', () => onCell(idx, x.cell === 'price' ? 'price' : 'qty')]];
+  }
+  return { findTodo, onHead, onCell, addLine };
 }
 
 // ═════════ 核对（纸单表格）═════════
@@ -451,106 +677,23 @@ export async function pageConfirm(show) {
   const d = await receipts.loadDraft();
   if (!d) return go('#/home');
   if (!d.editingId && d.source !== 'photo') return go('#/edit', { replace: true });
-  if (d.dateUnset) await autoDateByNo(d).catch(() => false);
   const isNew = !d.editingId, url = await photoUrl(d.photoId), orig = isNew ? null : await receipts.getReceipt(d.editingId);
-  const queue = isNew ? await ocr.getQueue() : [], count = queue.some((q) => q.photoId === d.photoId) ? state.run + queue.length : 1;
+  let near = await queueDates(d), boatId = d.boatId, todo = [];
+  await autoDate(d, near).catch((e) => console.error(e));
   const box = h('div'), under = h('div', { class: 'stack slip-under' }), bar = h('div', { class: 'bottom-bar panel' });
-  let todo = [];
 
-  const changed = async () => { d.touched = 1; await receipts.saveDraft(d); await paint(); };
-  const okay = (what) => { d.ok = { ...d.ok, [what]: 1 }; return changed(); };
-  const lineDone = (kind, l, i) => { if (kind === 'del') undoLine(d, l, i); return changed(); };
-  const changeNo = async () => {
-    const v = await numberPrompt({ title: '单号', value: d.no });
-    if (v === null) return;
-    d.no = v;
-    if (d.dateByNo && d.dateByNo.forNo !== v) { d.dateUnset = true; d.dateByNo = null; } // 日期是照单号排的：重排
-    if (d.dateUnset) await autoDateByNo(d).catch(() => false);
-    okay('no');
+  const changed = async () => {
+    d.touched = 1;
+    if (d.boatId !== boatId) { boatId = d.boatId; near = await queueDates(d); }
+    await receipts.saveDraft(d);
+    await paint();
   };
-  const pickDay = async (v) => { if (v) { await setDay(d, v); changed(); } };
-  const onHead = async (what) => {
-    if (what === 'no') return changeNo();
-    if (what === 'date') return pickDay(await askDay(d));
-    if (await changeBoat(d)) changed();
-  };
-  const onCell = async (idx, what) => {
-    const l = d.lines[idx];
-    if (l.aside) {
-      const v = await chooseDialog({ title: `「${l.itemName}」这行没有算进总数`, options: [{ label: '要算进去', value: 'in' }, { label: '删掉这一行', value: 'del' }] });
-      if (v === 'in') { receipts.patchLine(l, { aside: 0, autoAside: null, struck: 0 }); return changed(); }
-      if (v === 'del') { d.lines.splice(idx, 1); return lineDone('del', l, idx); }
-      return;
-    }
-    if (what !== 'name') return openLine(d, { idx, field: what, url }, lineDone);
-    const it = await chooseItem(d.boatId, l.rawText || '', { canDelete: true });
-    if (it === 'delete') { d.lines.splice(idx, 1); return lineDone('del', l, idx); }
-    if (it) { await setFish(d, l, it); changed(); }
-  };
-
-  // ── 要她看的地方，照顺序一个个来：{ where, idx, cell, level, title, text, acts: [[字, 做什么, 样子]] } ──
-  async function findTodo() {
-    const out = [], today = todayStr(), sum = sumTotal(d.lines), ok = d.ok || {};
-    const same = await receipts.findSameNo(d.boatId, d.no, d.editingId);
-    const blocked = same && (!orig || normNo(orig.no) !== normNo(d.no) || orig.boatId !== d.boatId); // 旧资料里早就重复的不挡
-    if (blocked) {
-      const twin = isNew && (same.date === d.date || same.totalCents === sum);
-      out.push({ where: 'no', level: 'red', title: `单号 ${d.no}`, text: `${twin ? '这张单存过了' : '已经有这个单号的单'}：${formatDateCN(same.date)}，RM ${showRM(same.totalCents)}`,
-        acts: [isNew ? ['同一张，不用再存', () => dropSlip(d), 'primary'] : null, ['看那张', () => go('#/receipt/' + same.id)], ['改单号', changeNo]] });
-    }
-    if (d.dateUnset) {
-      const { prev, next } = await neighbors(d), days = receipts.datesBetween(prev, next, addDays), acts = [];
-      const add = (v, why) => { if (v && acts.length < 3 && !acts.some((a) => a.v === v)) acts.push(Object.assign([`${formatDateCN(v)}${why ? `（${why}）` : ''}`, () => pickDay(v)], { v })); };
-      if (days.length && days.length <= 3) days.forEach((v) => add(v, '照单号'));
-      else { if (prev) add(prev.date, '跟前一张同一天'); if (next) add(next.date, '跟后一张同一天'); }
-      add(d.shotDate, '拍照那天');
-      add(today, '今天');
-      add(addDays(today, -1), '昨天');
-      out.push({ where: 'date', level: 'red', title: '日期', text: '单上没写日期。看一下纸单，是哪一天的？', acts, day: true });
-    } else if (isNew && !ok.date) {
-      const b = d.dateByNo, why = b ? `单上没写日期，照单号排是 ${formatDateCN(d.date)}（${b.prev.no} 是 ${formatDateCN(b.prev.date)}，${b.next.no} 是 ${formatDateCN(b.next.date)}）`
-        : !d.dateFromPhoto ? '' : d.date > today ? `日期看成 ${formatDateCN(d.date)}，比今天还晚` : d.date < addDays(today, -35) ? `日期看成 ${formatDateCN(d.date)}，是一个多月以前` : '';
-      if (why) out.push({ where: 'date', level: 'strong', title: '日期', text: why, acts: [['没错', () => okay('date')], ['改日子', () => onHead('date')]] });
-    }
-    if (isNew && !ok.no && !blocked) {
-      const far = d.noFromPhoto ? await receipts.farNo(d.boatId, d.no) : null;
-      if (!d.noFromPhoto || far) out.push({ where: 'no', level: 'strong', title: '单号', text: far ? `单号 ${d.no} 跟最近的 ${far} 差很远，是不是看错了？` : `单上的单号看不清，先填 ${d.no}`, acts: [['没错', () => okay('no')], ['改单号', changeNo]] });
-    }
-    const sure = receipts.totalProven(d), rowNo = new Map(slipRows(d.lines).map((r) => [r.idx, r.no]));
-    const order = d.lines.map((_, i) => i).sort((a, b) => rowNo.get(a) - rowNo.get(b));
-    for (const idx of order) {
-      const l = d.lines[idx];
-      for (const x of receipts.lineIssues(l, sure)) if (x.level !== 'weak') out.push({ where: 'line', idx, cell: x.cell, level: x.level, title: `第 ${rowNo.get(idx)} 行　${l.itemName}`, text: x.text, acts: lineActs(l, idx, x) });
-    }
-    const w = d.writtenTotalCents;
-    if (w != null && w !== sum && !ok.total) out.push({ where: 'total', level: 'strong', title: '总计', text: `船家写 ${showRM(w)}，算出来 ${showRM(sum)}，差 ${showRM(Math.abs(w - sum))}`, acts: [['照算出来的', () => okay('total')]] });
-    return out;
-  }
-  function lineActs(l, idx, x) {
-    const yes = (label) => [label, () => { if (x.cell === 'row') delete l.maybeSub; l.ok = { ...l.ok, [x.cell]: 1 }; return changed(); }, 'yes-btn'];
-    const fixes = x.fixes.map((f) => [f.label, () => { if (x.cell === 'row') delete l.maybeSub; receipts.patchLine(l, f.patch); l.ok = { ...l.ok, [x.cell]: 1 }; return changed(); }, 'primary']);
-    const word = ocr.cleanFishName(l.rawText);
-    if (x.cell === 'name' && x.level === 'red') {
-      return [['选鱼名', () => onCell(idx, 'name'), 'primary'], word ? [`新增「${word}」`, async () => { const it = await addFish(d.boatId, word); if (it) { await setFish(d, l, it); changed(); } }] : null];
-    }
-    if (x.cell === 'name') return [yes(`对，是${l.itemName}`), ['选别的鱼', () => onCell(idx, 'name')]];
-    if (x.cell === 'row') return l.aside ? [yes('对，不用算'), ...fixes.map(([label, run]) => [label, run])] : [...fixes, yes('不是，要算')]; // 最可能对的放前面
-    if (x.level === 'red') return [[x.cell === 'qty' ? '填公斤' : '填单价', () => onCell(idx, x.cell), 'primary'], ['这行不算', () => { receipts.patchLine(l, { aside: 1 }); changed(); }]];
-    return [...fixes, yes('没错'), ['自己改', () => onCell(idx, x.cell === 'price' ? 'price' : 'qty')]];
-  }
+  const desk = slipDesk(d, { changed, drop: dropSlip, url, orig, others: () => near });
 
   function paintBar(x) {
-    const sum = sumTotal(d.lines);
-    if (!x) return fill(bar, btn(`${isNew ? '确认保存' : '保存修改'}　RM ${showRM(sum)}`, () => saveSlip(d, gridJob), 'primary big'));
-    const strip = x.where === 'line' ? rowStrip(d, d.lines[x.idx], x.cell, url) : null;
-    const acts = x.acts.filter(Boolean);
-    if (url && !strip) acts.push(['照片', () => showPhoto(url), 'p-pic']);
-    fill(bar,
-      h('div', { class: 'p-top' }, h('b', { class: 'grow' }, x.title), h('span', { class: 'p-count' }, todo.length > 1 ? `还有 ${todo.length} 处` : '最后 1 处'),
-        todo.some((t) => t.level === 'red') ? null : btn('直接保存', () => saveSlip(d, gridJob), 'p-skip')),
-      h('p', { class: 'p-text' + (x.level === 'red' ? ' red' : '') }, x.text),
-      strip,
-      h('div', { class: 'p-acts' }, acts.map(([label, run, cls = 'plain']) => btn(label, run, cls)), x.day ? dayButton('别的日子', '', pickDay) : null));
+    const save = () => saveSlip(d, gridJob);
+    if (x) return askPanel(bar, x, { url, left: todo.length, skip: todo.some((t) => t.level === 'red') ? null : btn('直接保存', save, 'p-skip') });
+    fill(bar, btn([h('span', null, isNew ? '确认保存' : '保存修改'), h('span', null, `RM ${showRM(sumTotal(d.lines))}`)], calm(d.draftId, 'save')(save), 'primary big wrap'));
   }
   async function paintUnder() {
     const w = d.writtenTotalCents, miss = isNew ? await receipts.missingNosBefore(d.boatId, d.no) : [];
@@ -560,22 +703,22 @@ export async function pageConfirm(show) {
   }
   // 现在要看的那一行滑到看得到的地方（下面那一条会挡住）
   function showCur(x) {
-    const el = !x ? null : x.where === 'line' ? box.querySelector('tr.cur') : x.where === 'total' ? box.querySelector('tr.tot') : box.querySelector('.slip-head');
+    const el = x && box.querySelector({ line: 'tr.cur', total: 'tr.tot', no: '.slip-head', date: '.slip-head' }[x.where] || 'none');
     if (!el) return;
     const r = el.getBoundingClientRect(), room = window.innerHeight - bar.getBoundingClientRect().height;
     if (r.top < 60 || r.bottom > room - 8) window.scrollBy({ top: r.top - Math.max(60, room * 0.4), behavior: 'smooth' });
   }
   async function paint() {
-    todo = await findTodo();
+    todo = [...await desk.findTodo(), ...await nameTodos([d], changed)];
     const x = todo[0] || null;
-    fill(box, await slipView(d, { draft: true, sure: receipts.totalProven(d), cur: x?.where === 'line' ? x : null, onCell, onHead }));
+    fill(box, await slipView(d, { draft: true, sure: receipts.totalProven(d), cur: x?.where === 'line' ? x : null, onCell: desk.onCell, onHead: desk.onHead }));
     await paintUnder();
     paintBar(x);
     fitBar();
     showCur(x);
   }
 
-  // 照片上的格子：先出画面，再慢慢量；量好了就看得到那一行的照片
+  // 照片上的格子：先出画面，再慢慢量；还没有放大照片的那一题，量好了就看得到
   let alive = true;
   window.addEventListener('page-change', () => { alive = false; }, { once: true });
   const gridJob = !d.gridAsk ? null : ocr.measureGrid(d.photoId, d.gridAsk).catch(() => null).then(async (grid) => {
@@ -583,7 +726,7 @@ export async function pageConfirm(show) {
     if (grid) d.grid = grid;
     const cur = await receipts.loadDraft();
     if (cur?.draftId === d.draftId) { delete cur.gridAsk; if (grid) cur.grid = grid; await receipts.saveDraft(cur); }
-    if (alive && grid && todo[0]?.where === 'line') { paintBar(todo[0]); fitBar(); }
+    if (alive && grid && todo[0]?.where === 'line' && !todo[0].area) await paint();
   });
 
   const back = async () => {
@@ -593,15 +736,11 @@ export async function pageConfirm(show) {
     closeTo('#/receipt/' + d.editingId);
   };
   const drop = async () => { if (await confirmDialog({ title: '这张单不要了？', text: d.photoId ? '照片还留在手机里。' : '', ok: '不要了', cancel: '接着核对', danger: true })) dropSlip(d); };
-  const addLine = async () => {
-    const it = await chooseItem(d.boatId);
-    if (it) openLine(d, { item: it }, lineDone);
-  };
   show(
-    topBar(!isNew ? '修改这张单' : count > 1 ? `第 ${state.run + 1} / ${count} 张` : '核对一下', back),
+    topBar(isNew ? '核对一下' : '修改这张单', back),
     box, under,
     h('div', { class: 'row3 slip-tools' },
-      btn([icon('plus'), '加一行'], addLine, 'plain'),
+      btn([icon('plus'), '加一行'], desk.addLine, 'plain'),
       url ? btn([icon('image'), '照片'], () => showPhoto(url), 'plain') : h('span'),
       isNew ? btn('不要了', drop, 'danger-outline') : btn('不改了', back, 'plain')),
     bar);

@@ -246,8 +246,8 @@ async function pageLock(show) {
 const mini = (...kids) => h('div', { class: 'tut-pic', 'aria-hidden': 'true' }, kids);
 const cell = (t, cls = '') => h('span', { class: cls }, t);
 const TUTORIAL = [
-  ['拍单子', '按「拍单子」，对着纸单拍。很多张可以一张接一张拍，拍完再按「好了」。', () => mini(h('div', { class: 'tp-paper' }, icon('receipt'), icon('receipt'), icon('receipt')), h('div', { class: 'tp-btn' }, icon('camera'), '拍单子'))],
-  ['只看有疑问的地方', '看得清楚的都帮你填好了。黄色、红色的才要看一下：没错就按「没错」，不对就改。', () => mini(h('div', { class: 'tp-table' }, cell('白月'), cell('24.5'), cell('8.50'), cell('208.25'), cell('红鸡'), cell('10'), cell('3.50', 'warn'), cell('35.00')), h('div', { class: 'tp-ask' }, cell('单价 3.50？'), cell('没错', 'yes')))],
+  ['拍单子', '按「拍单子」，对着纸单拍。很多张可以一张接一张拍，拍完再按「拍好了」。', () => mini(h('div', { class: 'tp-paper' }, icon('receipt'), icon('receipt'), icon('receipt')), h('div', { class: 'tp-btn' }, icon('camera'), '拍单子'))],
+  ['只看有疑问的地方', '看得清楚的都帮你填好了。看不准的会放大照片问你，按对的那个就好。问完按「全部存」。', () => mini(h('div', { class: 'tp-table' }, cell('白月'), cell('24.5'), cell('8.50'), cell('208.25'), cell('红鸡'), cell('10'), cell('3.50', 'warn'), cell('35.00')), h('div', { class: 'tp-ask' }, cell('单价 3.50？'), cell('没错', 'yes')))],
   ['发给船家', '存好了按「发给船家」，选 WhatsApp，就把写好金额的单发过去。', () => mini(h('div', { class: 'tp-chat' }, h('div', { class: 'tp-table small' }, cell('总计'), cell('243.25', 'sum')), icon('check')))],
   ['月底结账', '「月结」帮你加好整个月。付了钱、借支都可以记，还欠多少一看就知道。', () => mini(h('div', { class: 'tp-owed' }, cell('还欠'), h('b', null, 'RM 3,152.21')), h('div', { class: 'tp-btn soft' }, icon('check'), '结清'))],
   ['WhatsApp 里的照片', '安卓手机：在 WhatsApp 点开照片，按「分享」选「算鱼账」。苹果手机：先存照片，再按「从相册选」。', () => mini(h('div', { class: 'tp-paper' }, icon('image'), icon('send'), icon('receipt')))],
