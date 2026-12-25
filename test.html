@@ -958,7 +958,7 @@ check('高空薄云不当阴天，雷达没雨时按低中云量判晴阴', [
 ].map((w) => sky.weatherKind(w.code, w.rain)), ['clear', 'few', 'cloudy']);
 // 2026-12-25 下午 2 点真实资料：哥打峇鲁低云 60～86%，卫星照片却大致晴；梳邦真的阴
 const sunny = (weather_code, low, shortwave_radiation, terrestrial_radiation, dbz = 0) => { const w = worker.withRadar(worker.cleanWeather({ current: { weather_code, temperature_2m: 30, precipitation: 0, cloud_cover: 100, cloud_cover_low: low, cloud_cover_mid: 18, cloud_cover_high: 100, shortwave_radiation, terrestrial_radiation, interval: 900 } }), { dbz, rain: worker.dbzToRain(dbz) }); return sky.weatherKind(w.code, w.rain); };
-check('白天照「太阳有几成照到地面」分晴阴，不看云量；有雨照样是雨；晚上看云量', [sunny(51, 86, 660, 1190), sunny(3, 86, 800, 1190), sunny(81, 87, 315, 1218), sunny(1, 0, 200, 1190), sunny(3, 86, 660, 1190, 30), sunny(3, 86, 0, 0), sunny(3, 5, 0, 0)], ['few', 'clear', 'cloudy', 'cloudy', 'rain', 'cloudy', 'few']);
+check('白天照「太阳有几成照到地面」分晴阴，不看云量；早上太阳低也对；有雨照样是雨；晚上看云量', [sunny(51, 86, 660, 1190), sunny(3, 86, 800, 1190), sunny(3, 86, 140, 270), sunny(81, 87, 315, 1218), sunny(1, 0, 200, 1190), sunny(3, 86, 660, 1190, 30), sunny(3, 86, 0, 0), sunny(3, 5, 0, 0)], ['few', 'clear', 'clear', 'cloudy', 'cloudy', 'rain', 'cloudy', 'few']);
 check('晚上 9 点到半夜 4:59 提醒休息', [calc.isRestTime(at(20, 59)), calc.isRestTime(at(21)), calc.isRestTime(at(2)), calc.isRestTime(at(5))], [false, true, true, false]);
 check('过了半夜还算前一晚（同一晚只提醒一次）', [calc.nightOf(at(22)), calc.nightOf(at(1, 30, 4))], ['2026-12-03', '2026-12-03']);
 check('跨月的半夜也对', calc.nightOf(new Date(2027, 0, 1, 2)), '2026-12-31');
